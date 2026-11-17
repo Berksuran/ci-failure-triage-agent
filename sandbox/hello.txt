@@ -1,0 +1,1 @@
+Hello! This is a secret message from the filesystem MCP server. The project name is Project Phoenix.
