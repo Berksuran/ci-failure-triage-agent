@@ -1,12 +1,11 @@
 """Score D3 on labeled CI logs. Tune on dev. The test split is a final measurement.
 
-Does not import the graph. The Decision API call is local to this file.
+Does not import the graph. Compression and the Decision API call live in triage.classifier.
 """
 
 import argparse
 import json
-import os
-import time
+import sys
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,71 +14,42 @@ import httpx
 from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 load_dotenv(ROOT / ".env")
+
+from triage.classifier import (  # imported after ROOT is on sys.path
+    CRITERIA_B,
+    D3_API_KEY,
+    D3_MODEL,
+    D3_TIMEOUT_SECONDS,
+    INSTRUCTIONS,
+    ask_d3,
+    compress,
+)
 
 SAMPLE_PATH = ROOT / "data" / "sample.jsonl"
 LABELS_PATH = ROOT / "data" / "labels.jsonl"
 RAW_DIR = ROOT / "data" / "raw"
 EVAL_DIR = ROOT / "data" / "eval"
 
-D3_API_KEY = os.getenv("D3_API_KEY")
-D3_BASE_URL = os.getenv("D3_BASE_URL", "https://decision.vllm-sr.ai")
-D3_MODEL = os.getenv("D3_MODEL", "vllm-sr/d3-ultra")
-# Service limit is 35s including the wait. Stay above that so a 504 can arrive.
-D3_TIMEOUT_SECONDS = 45.0
-
-# d3-ultra allows 131072 state characters. The token estimate is about one
-# byte per character plus the question, so 120000 leaves room for the question.
-MAX_STATE_CHARS = 120_000
-PER_JOB_LINES = 20
-MAX_ERROR_LINES = 80
-ERROR_WORDS = (
-    "error",
-    "failed",
-    "exception",
-    "timeout",
-    "traceback",
-    "temporary failure",
-    "could not resolve",
-    "no space left",
-    "rate limit",
-)
 SCORED = ("infra", "real_bug")
 
 CONFIGS = {
     "A": {
-        "instructions": "Why did this CI run fail? Choose the single best label.",
+        "instructions": INSTRUCTIONS,
         "criteria": {
-            "infra": (
-                "Environment failure unrelated to the code under test: "
-                "a package or apt download failure, DNS, no space left, "
-                "a lost runner, a registry 5xx, or a rate limit"
-            ),
+            "infra": CRITERIA_B["infra"],
             "flaky": (
                 "Tests ran, but the result looks non-deterministic: "
                 "timeouts, races, or order dependence"
             ),
-            "real_bug": (
-                "A consistent failure attributable to the code change: "
-                "a deterministic assertion failure, a build, lint, or type error, "
-                "or an import error"
-            ),
+            "real_bug": CRITERIA_B["real_bug"],
         },
     },
     "B": {
-        "instructions": "Why did this CI run fail? Choose the single best label.",
-        "criteria": {
-            "infra": (
-                "Environment failure unrelated to the code under test: "
-                "a package or apt download failure, DNS, no space left, "
-                "a lost runner, a registry 5xx, or a rate limit"
-            ),
-            "real_bug": (
-                "A consistent failure attributable to the code change: "
-                "a deterministic assertion failure, a build, lint, or type error, "
-                "or an import error"
-            ),
-        },
+        "instructions": INSTRUCTIONS,
+        "criteria": CRITERIA_B,
     },
 }
 
@@ -88,79 +58,6 @@ def read_jsonl(path: Path) -> list[dict]:
     if not path.exists():
         return []
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-
-
-def compress(text: str) -> str:
-    jobs: dict[str, list[str]] = {}
-    order: list[str] = []
-    extras: list[tuple[str, str]] = []
-    for line in text.splitlines():
-        parts = line.split("\t")
-        if len(parts) >= 3:
-            job, message = parts[0], "\t".join(parts[2:])
-        elif len(parts) == 2:
-            job, message = parts[0], parts[1]
-        else:
-            job, message = "(no job)", line
-        if job not in jobs:
-            jobs[job] = []
-            order.append(job)
-        jobs[job].append(message)
-        lowered = message.lower()
-        if any(word in lowered for word in ERROR_WORDS):
-            extras.append((job, message))
-
-    kept: list[str] = []
-    tail_set: set[tuple[str, str]] = set()
-    for job in order:
-        tail = jobs[job][-PER_JOB_LINES:]
-        tail_set.update((job, message) for message in tail)
-        kept.append(f"## {job}")
-        kept.extend(tail)
-    earlier = [f"{job}: {message}" for job, message in extras if (job, message) not in tail_set]
-    if earlier:
-        kept.append("## earlier error lines")
-        kept.extend(earlier[-MAX_ERROR_LINES:])
-    body = "\n".join(kept)
-    if len(body) > MAX_STATE_CHARS:
-        body = body[-MAX_STATE_CHARS:]
-    return body
-
-
-def ask_d3(client: httpx.Client, config_name: str, state: str) -> tuple[dict | None, str | None, float]:
-    config = CONFIGS[config_name]
-    body = {
-        "model": D3_MODEL,
-        "state": state,
-        "questions": {
-            "cause": {
-                "type": "choice",
-                "instructions": config["instructions"],
-                "criteria": config["criteria"],
-            }
-        },
-    }
-    started = time.perf_counter()
-    try:
-        response = client.post(
-            f"{D3_BASE_URL}/v1/systemone",
-            json=body,
-            headers={"Authorization": f"Bearer {D3_API_KEY}"},
-        )
-    except httpx.TimeoutException:
-        elapsed = (time.perf_counter() - started) * 1000
-        return None, f"D3 did not answer within {D3_TIMEOUT_SECONDS}s", elapsed
-    elapsed = (time.perf_counter() - started) * 1000
-    if response.status_code != 200:
-        return None, f"HTTP {response.status_code}: {response.text[:300]}", elapsed
-    try:
-        answer = response.json()["answers"]["cause"]
-        prediction = answer["choice"]
-    except (KeyError, TypeError, json.JSONDecodeError) as exc:
-        return None, f"unexpected response: {exc}", elapsed
-    if prediction not in config["criteria"]:
-        return None, f"unexpected label: {prediction}", elapsed
-    return answer, None, elapsed
 
 
 def ratio(numerator: int, denominator: int) -> str:
@@ -284,7 +181,8 @@ def main() -> None:
                 record = _record(row, labels, None, None, 0, f"missing log {log_path.name}")
             else:
                 state = compress(log_path.read_text(encoding="utf-8", errors="replace"))
-                answer, error, latency = ask_d3(client, args.config, state)
+                config = CONFIGS[args.config]
+                answer, error, latency = ask_d3(client, state, config["instructions"], config["criteria"])
                 record = _record(row, labels, answer, latency, len(state), error)
             results.append(record)
             saved = {key: record[key] for key in ("id", "prediction", "probabilities", "confidence", "latency_ms", "input_chars", "error")}
