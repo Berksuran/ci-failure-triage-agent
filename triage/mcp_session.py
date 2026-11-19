@@ -19,7 +19,7 @@ ENV_PATH = ROOT / ".env"
 
 # Default toolset has no Actions tools. /readonly drops the workflow trigger.
 ACTIONS_URL = "https://api.githubcopilot.com/mcp/x/actions/readonly"
-REQUIRED_TOOLS = ("actions_list", "get_job_logs")
+REQUIRED_TOOLS = ("actions_list", "actions_get", "get_job_logs")
 
 
 def token_from_dotenv() -> str:

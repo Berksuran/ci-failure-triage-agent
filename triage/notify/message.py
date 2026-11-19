@@ -1,0 +1,382 @@
+"""Platform-neutral triage message, a Slack message, and Block Kit.
+
+The reason, the action, and the header are fixed templates. Key lines and a
+model suggestion are untrusted: they are neutralized and cannot become a
+mention, a link, or markdown, and they cannot choose a channel or a tool.
+
+slack_send_message.message expects standard markdown (**bold**, _italic_,
+`code`, links), not Slack mrkdwn, and one text element is limited to 5000
+characters. Bold is used only around our own label and action. Log-derived
+text stays plain. render_slack_blocks stays for a later webhook sink.
+"""
+
+import re
+from dataclasses import dataclass
+
+_MENTION = re.compile(
+    r"<!(?:channel|here|everyone)(?:\^[^>|]+)?(?:\|[^>]*)?>"
+    r"|<@[A-Z0-9]+(?:\|[^>]*)?>"
+    r"|<!subteam\^[^>|]+(?:\|[^>]*)?>"
+    r"|@(?:channel|here|everyone)\b",
+    re.I,
+)
+_SLACK_LINK = re.compile(r"<https?://[^>|]+(?:\|[^>]*)?>", re.I)
+_URL = re.compile(r"https?://\S+|www\.\S+|mirror\+file:\S+|file:\S+", re.I)
+_MRKDWN = re.compile(r"[*_~`<>&|]")
+_USER_ID = re.compile(r"\b[UW][A-Z0-9]{8,}\b")
+_TIMESTAMP = re.compile(r"^(?:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s*)+")
+_ANNOTATION = re.compile(r"^(?:##\[[^\]]+\]\s*)+")
+_GENERIC = re.compile(r"^process completed with exit code \d+\.?$", re.I)
+_AGGREGATOR = re.compile(r"all required jobs|alls-green|all checks passed", re.I)
+_EVIDENCE_ERROR = re.compile(r"\berror\b", re.I)
+_EVIDENCE_FAIL = re.compile(r"\b(?:FAILED|FAIL)\b")
+_EVIDENCE_TEMPORARY = re.compile(r"temporary failure", re.I)
+_APT = re.compile(r"(?:^|\s)E:")
+
+KEY_LINE_LIMIT = 160
+MAX_KEY_LINES = 3
+BOT_PREFIX = "[CI triage bot]"
+# The live slack_send_message description limits each text element to 5000
+# characters. The cap is on the whole message so the header, the decision,
+# and the run URL cannot be pushed over that limit by a long log excerpt.
+MESSAGE_LIMIT = 5000
+
+_DISPLAY = {"infra": "infra", "real_bug": "real bug", "flaky": "flaky"}
+_REASONS = {
+    ("infra", "d3", False): "This looks like an infrastructure failure, based on the D3 classifier.",
+    ("infra", "d3", True): (
+        "This looks like an infrastructure failure based on the D3 classifier, "
+        "and a later retry of the same commit does not change that."
+    ),
+    ("infra", "llm", False): "This looks like an infrastructure failure, based on the escalation model.",
+    ("infra", "llm", True): (
+        "This looks like an infrastructure failure based on the escalation model, "
+        "and a later retry of the same commit does not change that."
+    ),
+    ("real_bug", "d3", False): "This looks like a real bug in the change, based on the D3 classifier.",
+    ("real_bug", "d3", True): "This looked like a real bug, but the same commit passed on retry.",
+    ("real_bug", "llm", False): "This looks like a real bug in the change, based on the escalation model.",
+    ("real_bug", "llm", True): "This looked like a real bug, but the same commit passed on retry.",
+    ("flaky", "history rule", True): "The same commit failed and then passed on retry, so this is treated as flaky.",
+    ("flaky", "history rule", False): "This is treated as flaky from the retry history.",
+}
+_ACTIONS = {
+    "infra": "Re-run the job.",
+    "flaky": "Re-run the job.",
+    "real_bug": "Inspect the failing step.",
+}
+
+
+@dataclass(frozen=True)
+class TriageMessage:
+    final_label: str
+    decided_by: str
+    confidence: str
+    run_url: str
+    reason: str
+    key_lines: tuple[str, ...]
+    header: str
+    action: str
+    model_suggestion: str
+
+
+def neutralize(text: str, limit: int) -> str:
+    """Turn log text into plain words. Mentions, links, and markdown are removed."""
+    cleaned = _MENTION.sub("[mention]", text)
+    cleaned = _SLACK_LINK.sub("[link]", cleaned)
+    cleaned = _URL.sub("[link]", cleaned)
+    cleaned = _USER_ID.sub("[mention]", cleaned)
+    cleaned = _MRKDWN.sub(" ", cleaned)
+    cleaned = " ".join(cleaned.split())
+    if len(cleaned) > limit:
+        cleaned = cleaned[: limit - 3].rstrip() + "..."
+    return cleaned
+
+
+def _strip_log_chrome(line: str) -> str:
+    """Drop a leading timestamp and ##[error]-style annotation, repeatedly."""
+    text = " ".join(line.replace("\ufeff", "").split())
+    while text:
+        updated = _ANNOTATION.sub("", _TIMESTAMP.sub("", text)).strip()
+        if updated == text:
+            return text
+        text = updated
+    return ""
+
+
+def _is_evidence(text: str) -> bool:
+    if _APT.search(text):
+        return True
+    if _EVIDENCE_ERROR.search(text):
+        return True
+    if "Traceback" in text or "traceback" in text:
+        return True
+    if _EVIDENCE_FAIL.search(text):
+        return True
+    if _EVIDENCE_TEMPORARY.search(text):
+        return True
+    if "shutdown signal" in text.lower():
+        return True
+    return False
+
+
+def _aggregator(job: str) -> bool:
+    return _AGGREGATOR.search(job) is not None
+
+
+def _fold_targets(body: str) -> str:
+    """Replace fetch targets so a long apt path cannot crowd out the error text."""
+    collapsed = _SLACK_LINK.sub("[link]", body)
+    return _URL.sub("[link]", collapsed)
+
+
+_RESOLVE = re.compile(r"temporary failure resolving\s+\S+", re.I)
+
+
+def _signal_key(body: str) -> str:
+    """Same resolver failure with a different prefix is one line."""
+    match = _RESOLVE.search(body)
+    if match:
+        return match.group(0).casefold().strip("'\"")
+    return body.casefold()
+
+
+def _strong_evidence(text: str) -> bool:
+    if _EVIDENCE_TEMPORARY.search(text):
+        return True
+    if "Traceback" in text or "traceback" in text:
+        return True
+    if re.search(r"\bFAILED\b", text):
+        return True
+    return "shutdown signal" in text.lower()
+
+
+def select_key_lines(job_logs: dict[str, str], limit: int = MAX_KEY_LINES) -> list[str]:
+    """Up to `limit` log lines, evidence first and generic exit lines last.
+
+    Aggregator jobs are skipped. Identical lines are kept once. A generic
+    "Process completed with exit code N" line is used only when no other
+    line from a real job remains.
+    """
+    buckets = {"strong": [], "weak": [], "other": [], "generic": []}
+    placed: dict[str, tuple[str, int]] = {}
+    for job, text in job_logs.items():
+        if _aggregator(job):
+            continue
+        for raw in text.splitlines():
+            body = _fold_targets(_strip_log_chrome(raw))
+            body = " ".join(body.split())
+            if not body or not re.search(r"[A-Za-z]", body):
+                continue
+            key = _signal_key(body)
+            shown = job + ": " + body
+            if _GENERIC.match(body):
+                kind = "generic"
+            elif _strong_evidence(body):
+                kind = "strong"
+            elif _is_evidence(body):
+                kind = "weak"
+            else:
+                kind = "other"
+            if key in placed:
+                previous_kind, index = placed[key]
+                previous = buckets[previous_kind][index]
+                previous_body = previous.split(": ", 1)[-1]
+                if len(body) > len(previous_body):
+                    buckets[previous_kind][index] = shown
+                continue
+            buckets[kind].append(shown)
+            placed[key] = (kind, len(buckets[kind]) - 1)
+    strong = buckets["strong"]
+    weak = buckets["weak"]
+    other = buckets["other"]
+    generic = buckets["generic"]
+    chosen = strong[-limit:]
+    if len(chosen) < limit:
+        kept = [line.split(": ", 1)[-1] for line in chosen]
+        extra = [
+            line
+            for line in weak
+            if not any(line.split(": ", 1)[-1] in item for item in kept)
+        ]
+        chosen.extend(extra[-(limit - len(chosen)):])
+    if chosen:
+        return chosen
+    return (other or generic)[-limit:]
+
+
+def attempt_phrase(attempts: list[int], passed_on_retry: bool) -> str:
+    ordered = sorted({int(item) for item in attempts})
+    if passed_on_retry and len(ordered) >= 2:
+        return "attempt " + str(ordered[0]) + " failed, attempt " + str(ordered[-1]) + " passed"
+    if len(ordered) == 1:
+        return "attempt " + str(ordered[0]) + " failed"
+    if len(ordered) >= 2:
+        return "attempts " + ", ".join(str(item) for item in ordered) + " did not pass on retry"
+    return "attempts unknown"
+
+
+def reason_sentence(label: str | None, decided_by: str | None, passed_on_retry: bool) -> str:
+    """One fixed sentence. It does not include a threshold or any log text."""
+    key = (label or "", decided_by or "", bool(passed_on_retry))
+    sentence = _REASONS.get(key)
+    if sentence:
+        return sentence
+    shown = _DISPLAY.get(label or "", "unlabeled")
+    return "This run was labeled " + shown + "."
+
+
+def action_sentence(label: str | None) -> str:
+    """Fixed action for the label. Never copied from the log or the model."""
+    return _ACTIONS.get(label or "", "Review the run.")
+
+
+def _context_header(
+    *,
+    repo: str,
+    workflow: str,
+    ref: str,
+    sha: str,
+    run_id: str,
+    attempts: list[int],
+    passed_on_retry: bool,
+) -> str:
+    short_sha = sha[:7] if re.fullmatch(r"[0-9a-fA-F]{7,64}", sha or "") else "unknown"
+    parts = [
+        neutralize(repo, 80) or "repo unknown",
+        neutralize(workflow, 60) or "workflow unknown",
+        neutralize(ref, 60) or "branch unknown",
+        short_sha,
+        "run " + (neutralize(run_id, 20) or "unknown"),
+        attempt_phrase(attempts, passed_on_retry),
+    ]
+    return " · ".join(parts)
+
+
+def _bold_label(label: str) -> str:
+    """Standard markdown bold for the MCP message field."""
+    return "**" + _DISPLAY.get(label, "unknown") + "**"
+
+
+def _mrkdwn_label(label: str) -> str:
+    """Block Kit mrkdwn bold. The MCP message does not use this."""
+    return "*" + _DISPLAY.get(label, "unknown") + "*"
+
+
+def build_message(
+    *,
+    final_label: str | None,
+    decided_by: str | None,
+    confidence: float | None,
+    run_url: str,
+    passed_on_retry: bool,
+    repo: str,
+    workflow: str,
+    ref: str,
+    sha: str,
+    run_id: str,
+    attempts: list[int],
+    job_logs: dict[str, str],
+    model_suggestion: str,
+) -> TriageMessage:
+    """Assemble the notification from structured fields and neutralized log lines."""
+    label = final_label or ""
+    safe_lines = tuple(
+        neutralize(line, KEY_LINE_LIMIT) for line in select_key_lines(job_logs) if line.strip()
+    )
+    suggestion = neutralize(model_suggestion, 200) if model_suggestion.strip() else ""
+    rendered_confidence = "n/a" if confidence is None else f"{confidence:.4f}"
+    safe_url = run_url if run_url.startswith("https://") and _MENTION.search(run_url) is None else ""
+    return TriageMessage(
+        final_label=label or "n/a",
+        decided_by=decided_by or "n/a",
+        confidence=rendered_confidence,
+        run_url=safe_url,
+        reason=reason_sentence(label, decided_by, passed_on_retry),
+        key_lines=safe_lines,
+        header=_context_header(
+            repo=repo,
+            workflow=workflow,
+            ref=ref,
+            sha=sha,
+            run_id=run_id,
+            attempts=attempts,
+            passed_on_retry=passed_on_retry,
+        ),
+        action=action_sentence(label),
+        model_suggestion=suggestion,
+    )
+
+
+def render_slack_message(message: TriageMessage) -> str:
+    """One Slack message. Bold is only our template; log lines stay plain."""
+
+    def assemble(lines: tuple[str, ...], suggestion: str) -> str:
+        parts = [
+            BOT_PREFIX + " " + _bold_label(message.final_label),
+            message.header,
+            "",
+            message.reason + " (confidence " + message.confidence + ")",
+            "",
+            "**Action:** " + message.action,
+        ]
+        if suggestion:
+            parts.append("Model suggestion: " + suggestion)
+        parts.append("")
+        if not lines:
+            parts.append("Key lines: (none)")
+        else:
+            parts.append("Key lines:")
+            for index, line in enumerate(lines, start=1):
+                parts.append(str(index) + ". " + line)
+        parts.append("")
+        parts.append(message.run_url or "n/a")
+        return "\n".join(parts)
+
+    lines = message.key_lines
+    suggestion = message.model_suggestion
+    text = assemble(lines, suggestion)
+    while len(text) > MESSAGE_LIMIT and lines:
+        lines = lines[:-1]
+        text = assemble(lines, suggestion)
+    if len(text) > MESSAGE_LIMIT:
+        return text[: MESSAGE_LIMIT - 3].rstrip() + "..."
+    return text
+
+
+def render_text(message: TriageMessage) -> str:
+    return render_slack_message(message)
+
+
+def render_slack_blocks(message: TriageMessage) -> list[dict]:
+    """Block Kit for a later webhook. Key lines and the suggestion stay plain_text."""
+    summary = (
+        BOT_PREFIX + " " + _mrkdwn_label(message.final_label) + "\n"
+        + message.header + "\n"
+        + message.reason + " (confidence " + message.confidence + ")"
+    )
+    key_text = "\n".join(
+        str(index) + ". " + line for index, line in enumerate(message.key_lines, start=1)
+    ) or "(none)"
+    blocks = [
+        {"type": "section", "text": {"type": "mrkdwn", "text": summary}},
+        {"type": "section", "text": {"type": "mrkdwn", "text": "*Action:* " + message.action}},
+    ]
+    if message.model_suggestion:
+        blocks.append(
+            {
+                "type": "section",
+                "text": {"type": "plain_text", "text": "Model suggestion: " + message.model_suggestion},
+            }
+        )
+    blocks.append({"type": "section", "text": {"type": "plain_text", "text": "Key lines:\n" + key_text}})
+    blocks.append(
+        {"type": "section", "text": {"type": "mrkdwn", "text": message.run_url or "n/a"}},
+    )
+    return blocks
+
+
+def render_preview(message: TriageMessage) -> str:
+    import json
+
+    return render_text(message) + "\n\nSlack blocks:\n" + json.dumps(render_slack_blocks(message), indent=2)

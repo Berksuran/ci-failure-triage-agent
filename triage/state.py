@@ -1,5 +1,7 @@
 from typing import Annotated, TypedDict
 
+from triage.events import FailureEvent
+
 
 def add_timings(left: dict[str, float] | None, right: dict[str, float] | None) -> dict[str, float]:
     """Keep every node's seconds. A plain dict field would keep only the latest write."""
@@ -8,25 +10,33 @@ def add_timings(left: dict[str, float] | None, right: dict[str, float] | None) -
     return merged
 
 
-class RunRef(TypedDict):
-    owner: str
-    repo: str
-    run_id: int
+class LlmVerdict(TypedDict):
+    label: str
+    key_lines: list[str]
+    reasoning: str
+    suggested_action: str
+
+
+class TokenUsage(TypedDict):
+    input_tokens: int
+    output_tokens: int
 
 
 class TriageState(TypedDict, total=False):
-    """Shared triage bag. A node returns only the keys it changes.
+    """Shared triage bag. run_ref is an opaque locator. Nodes read the event."""
 
-    error is set when fetch or classify cannot continue. timings uses a reducer
-    so fetch_logs and classify both survive into the report.
-    """
-
-    run_ref: RunRef
-    job_logs: dict[str, str]
+    run_ref: str
+    event: FailureEvent
+    d3_label: str
     label: str
     probabilities: dict[str, float]
     confidence: float
+    llm_verdict: LlmVerdict
+    token_usage: TokenUsage
+    final_label: str
+    decided_by: str
+    reason: str
     report: str
+    notification: str
     error: str
-    fetch_note: str
     timings: Annotated[dict[str, float], add_timings]
