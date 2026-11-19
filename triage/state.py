@@ -36,6 +36,7 @@ class TriageState(TypedDict, total=False):
     final_label: str
     decided_by: str
     reason: str
+    disagreement: bool
     report: str
     notification: str
     error: str

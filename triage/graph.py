@@ -136,6 +136,11 @@ def hybrid_choice(d3_label: str, confidence: float, llm_label: str | None, thres
     return llm_label or "", "llm", reason
 
 
+def labels_disagree(d3_label: str, model_label: str | None) -> bool:
+    """True only when both models ran and their labels differ. The final label is unchanged."""
+    return bool(model_label) and model_label != d3_label
+
+
 def apply_history(base: str, decided_by: str, reason: str, passed_on_retry: bool) -> tuple[str, str, str]:
     if passed_on_retry and base == "real_bug":
         return (
@@ -266,6 +271,7 @@ def finalize(state: TriageState) -> dict:
         "final_label": final_label,
         "decided_by": decided_by,
         "reason": reason,
+        "disagreement": labels_disagree(d3_label, llm_label if isinstance(llm_label, str) else None),
         "timings": {"finalize": time.perf_counter() - started},
     }
 
@@ -302,6 +308,7 @@ def report(state: TriageState) -> dict:
     final_label = state.get("final_label")
     lines.append("final label: " + (str(final_label) if final_label else "n/a"))
     lines.append("decided_by: " + str(state.get("decided_by") or "n/a"))
+    lines.append("disagreement: " + str(bool(state.get("disagreement"))).lower())
     reason = state.get("reason")
     if reason:
         lines.append("reason: " + _ascii(reason, limit=None))
@@ -369,16 +376,50 @@ def report(state: TriageState) -> dict:
     return {"report": "\n".join(lines)}
 
 
+_TRIAGE_LABELS = {"infra", "flaky", "real_bug"}
+
+
+def notify_refusal(state: TriageState) -> str | None:
+    """Why this run must not be posted. None means the verdict may be shown.
+
+    A failed fetch has no label. Posting it would look like a triage result.
+    The check is here, in the node, so a graph edge cannot be the only guard.
+    """
+    if state.get("event") is None:
+        return state.get("error") or "The CI event did not load."
+    if state.get("error"):
+        return str(state["error"])
+    label = state.get("final_label")
+    confidence = state.get("confidence")
+    if label not in _TRIAGE_LABELS or isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
+        return "No valid final label, so this is not a triage result."
+    return None
+
+
 async def notify(state: TriageState, runtime: Runtime) -> dict:
     started = time.perf_counter()
+    refused = notify_refusal(state)
+    if refused:
+        return {
+            "notification": "NOT SENT. Slack was not contacted. " + refused,
+            "timings": {"notify": time.perf_counter() - started},
+        }
     event = state.get("event")
     verdict = state.get("llm_verdict") or {}
     suggestion = str(verdict.get("suggested_action") or "") if verdict else ""
+    model_label = str(verdict.get("label") or "") if verdict else ""
+    shared = {
+        "final_label": state.get("final_label"),
+        "decided_by": state.get("decided_by"),
+        "d3_label": state.get("d3_label"),
+        "d3_confidence": state.get("confidence"),
+        "model_label": model_label,
+        "disagreement": bool(state.get("disagreement")),
+        "model_suggestion": suggestion,
+    }
     if event is None:
         message = build_message(
-            final_label=state.get("final_label"),
-            decided_by=state.get("decided_by"),
-            confidence=state.get("confidence"),
+            **shared,
             run_url="",
             passed_on_retry=False,
             repo="",
@@ -388,13 +429,10 @@ async def notify(state: TriageState, runtime: Runtime) -> dict:
             run_id=state.get("run_ref") or "",
             attempts=[],
             job_logs={},
-            model_suggestion=suggestion,
         )
     else:
         message = build_message(
-            final_label=state.get("final_label"),
-            decided_by=state.get("decided_by"),
-            confidence=state.get("confidence"),
+            **shared,
             run_url=event.run_url,
             passed_on_retry=bool(event.attempts.passed_on_retry),
             repo=event.repo,
@@ -404,14 +442,16 @@ async def notify(state: TriageState, runtime: Runtime) -> dict:
             run_id=event.run_id,
             attempts=list(event.attempts.attempts),
             job_logs=event.job_logs,
-            model_suggestion=suggestion,
         )
     notifier = None if runtime.context is None else runtime.context.get("notifier")
     send = False if runtime.context is None else bool(runtime.context.get("send"))
     if notifier is None:
-        text = "No notifier is configured."
+        text = "NOT SENT. Slack was not contacted. No notifier is configured."
     else:
-        text = await notifier.notify(message, send=send)
+        try:
+            text = await notifier.notify(message, send=send)
+        except Exception as exc:
+            text = "NOT SENT. " + _reason(exc)
     return {
         "notification": text,
         "timings": {"notify": time.perf_counter() - started},

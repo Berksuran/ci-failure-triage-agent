@@ -17,20 +17,21 @@ from triage.events import AttemptInfo, FailureEvent
 PAGE_SIZE = 100
 MAX_PAGES = 10
 TAIL_LINES = 500
-MCP_RETRIES = 2
+MCP_ATTEMPTS = 3
 MCP_BACKOFF_SECONDS = 0.4
 LOG_CONCURRENCY = 4
 
 _URL = re.compile(r"https?://\S+")
 _SECRET = re.compile(r"(Bearer\s+)\S+|\b(?:gho|ghp|ghu|ghs|github_pat)_[A-Za-z0-9_]+\b", re.I)
-_AUTH = re.compile(
-    r"\b(401|403)\b|unauthorized|forbidden|bad credentials|requires authentication|"
+_PERMANENT = re.compile(
+    r"\b(401|403|404)\b|unauthorized|forbidden|not found|bad credentials|requires authentication|"
     r"resource not accessible|insufficient permission",
     re.I,
 )
 _TRANSIENT = re.compile(
     r"\b(408|429|500|502|503|504)\b|timeout|timed out|connection reset|connection aborted|"
-    r"broken pipe|server error|peer closed|disconnect|temporarily|remoteprotocol|closed stream",
+    r"broken pipe|server error|peer closed|disconnect|temporarily unavailable|temporarily|"
+    r"remoteprotocol|closed stream|stream error|\bGOAWAY\b|\bCANCEL\b",
     re.I,
 )
 _STREAM_ERRORS = (
@@ -79,18 +80,24 @@ def _leaves(exc: BaseException) -> list[BaseException]:
     return [exc]
 
 
-def _auth_failure(text: str) -> bool:
-    return _AUTH.search(text) is not None
+def _permanent_failure(text: str) -> bool:
+    return _PERMANENT.search(text) is not None
 
 
 def _transient_failure(text: str) -> bool:
+    if _permanent_failure(text):
+        return False
     return _TRANSIENT.search(text) is not None
 
 
 def _retry_exception(exc: BaseException) -> bool:
+    """Retry transport failures. 401, 403, and 404 are final."""
     leaves = _leaves(exc)
-    if any(_auth_failure(str(leaf)) for leaf in leaves):
-        return False
+    for leaf in leaves:
+        if isinstance(leaf, httpx.HTTPStatusError) and leaf.response.status_code in (401, 403, 404):
+            return False
+        if _permanent_failure(str(leaf)):
+            return False
     for leaf in leaves:
         if isinstance(leaf, httpx.HTTPStatusError):
             if leaf.response.status_code in (408, 429, 500, 502, 503, 504):
@@ -102,8 +109,7 @@ def _retry_exception(exc: BaseException) -> bool:
 
 
 def _retry_tool_error(text: str) -> bool:
-    if _auth_failure(text):
-        return False
+    """Retry an MCP tool result whose text is a transient stream or HTTP failure."""
     return _transient_failure(text)
 
 
@@ -111,22 +117,32 @@ def _result_text(result) -> str:
     return "\n".join(getattr(block, "text", "") or "" for block in (result.content or []))
 
 
+def _call_label(name: str, arguments: dict) -> str:
+    method = arguments.get("method")
+    if isinstance(method, str) and method:
+        return name + " " + method
+    return name
+
+
 async def _call_json(session: ClientSession, name: str, arguments: dict, timeout: float) -> tuple[dict | None, str | None]:
+    """Call one GitHub tool. A transient tool-result error is retried; 401/403/404 are not."""
+    label = _call_label(name, arguments)
     last_error = "GitHub MCP call failed"
-    for attempt in range(MCP_RETRIES + 1):
+    for attempt in range(1, MCP_ATTEMPTS + 1):
+        retry = False
         try:
             result = await session.call_tool(name, arguments, read_timeout_seconds=timeout)
         except Exception as exc:
             last_error = _reason(exc)
-            if not _retry_exception(exc) or attempt == MCP_RETRIES:
-                return None, last_error
+            retry = _retry_exception(exc)
         else:
             text = _result_text(result)
             if result.is_error:
                 last_error = _redact(text or "tool reported an error")
-                if not _retry_tool_error(text) or attempt == MCP_RETRIES:
-                    return None, last_error
+                retry = _retry_tool_error(text)
             else:
+                if attempt > 1:
+                    print(f"[MCP] {label} succeeded on attempt {attempt}/{MCP_ATTEMPTS}")
                 try:
                     payload = json.loads(text)
                 except json.JSONDecodeError:
@@ -134,7 +150,15 @@ async def _call_json(session: ClientSession, name: str, arguments: dict, timeout
                 if not isinstance(payload, dict):
                     return None, "GitHub MCP returned an unexpected tool payload"
                 return payload, None
-        await asyncio.sleep(MCP_BACKOFF_SECONDS * (2**attempt))
+        if retry and attempt < MCP_ATTEMPTS:
+            print(f"[MCP] {label} attempt {attempt}/{MCP_ATTEMPTS} failed (transient): {last_error}")
+            await asyncio.sleep(MCP_BACKOFF_SECONDS * (2 ** (attempt - 1)))
+            continue
+        if retry:
+            print(f"[MCP] {label} failed after {attempt}/{MCP_ATTEMPTS} attempts: {last_error}")
+        else:
+            print(f"[MCP] {label} failed on attempt {attempt}/{MCP_ATTEMPTS}; not retried: {last_error}")
+        return None, last_error
     return None, last_error
 
 

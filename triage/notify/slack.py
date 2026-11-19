@@ -102,31 +102,46 @@ def _input_schema(tool) -> dict:
     return schema or {}
 
 
-def _dry_run_text(arguments: dict) -> str:
+def _argument_text(arguments: dict) -> str:
     printable = {
         "channel_id": mask_channel(str(arguments["channel_id"])),
         "message": arguments["message"],
         "unfurl_app_links": arguments["unfurl_app_links"],
     }
     reject_extra_keys(printable)
-    return (
-        "Slack dry-run. No message was sent.\n"
-        "tool: " + ALLOWED_TOOL + "\n"
-        "arguments:\n"
-        + json.dumps(printable, indent=2, ensure_ascii=False)
-    )
+    return "tool: " + ALLOWED_TOOL + "\narguments:\n" + json.dumps(printable, indent=2, ensure_ascii=False)
+
+
+def _receipt(result) -> str:
+    """Id or timestamp from the tool result. Secrets are redacted."""
+    chunks: list[str] = []
+    for block in result.content or []:
+        text = getattr(block, "text", "") or ""
+        if text:
+            chunks.append(text)
+    structured = getattr(result, "structuredContent", None)
+    if structured is None:
+        structured = getattr(result, "structured_content", None)
+    if structured:
+        chunks.append(json.dumps(structured, default=str))
+    body = " ".join(chunks).strip()
+    return _redact(body)[:400]
 
 
 class SlackNotifier:
     async def notify(self, message: TriageMessage, *, send: bool) -> str:
         arguments = build_arguments(render_slack_message(message), _channel_id())
+        preview = _argument_text(arguments)
         if not send:
-            return _dry_run_text(arguments)
-        await _post(arguments)
-        return "Sent with Slack tool " + ALLOWED_TOOL + ".\n\n" + _dry_run_text(arguments)
+            return "DRY-RUN, nothing sent\n" + preview
+        receipt = await _post(arguments)
+        sent = "SENT via " + ALLOWED_TOOL
+        if receipt:
+            sent += "\n" + receipt
+        return sent
 
 
-async def _post(arguments: dict) -> None:
+async def _post(arguments: dict) -> str:
     reject_extra_keys(arguments)
     token = _user_token()
     headers = {"Authorization": "Bearer " + token}
@@ -160,3 +175,4 @@ async def _post(arguments: dict) -> None:
     if getattr(result, "is_error", False):
         body = " ".join(getattr(block, "text", "") or "" for block in (result.content or []))
         raise RuntimeError("Slack send failed: " + _redact(body or "tool reported an error"))
+    return _receipt(result)

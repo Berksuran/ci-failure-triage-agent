@@ -45,13 +45,11 @@ _DISPLAY = {"infra": "infra", "real_bug": "real bug", "flaky": "flaky"}
 _REASONS = {
     ("infra", "d3", False): "This looks like an infrastructure failure, based on the D3 classifier.",
     ("infra", "d3", True): (
-        "This looks like an infrastructure failure based on the D3 classifier, "
-        "and a later retry of the same commit does not change that."
+        "The same commit passed on retry, so a transient environment problem is likely."
     ),
     ("infra", "llm", False): "This looks like an infrastructure failure, based on the escalation model.",
     ("infra", "llm", True): (
-        "This looks like an infrastructure failure based on the escalation model, "
-        "and a later retry of the same commit does not change that."
+        "The same commit passed on retry, so a transient environment problem is likely."
     ),
     ("real_bug", "d3", False): "This looks like a real bug in the change, based on the D3 classifier.",
     ("real_bug", "d3", True): "This looked like a real bug, but the same commit passed on retry.",
@@ -65,6 +63,7 @@ _ACTIONS = {
     "flaky": "Re-run the job.",
     "real_bug": "Inspect the failing step.",
 }
+_REVIEW_ACTION = "Review manually."
 
 
 @dataclass(frozen=True)
@@ -78,6 +77,9 @@ class TriageMessage:
     header: str
     action: str
     model_suggestion: str
+    d3_line: str
+    model_line: str
+    disagreement: bool
 
 
 def neutralize(text: str, limit: int) -> str:
@@ -169,7 +171,7 @@ def select_key_lines(job_logs: dict[str, str], limit: int = MAX_KEY_LINES) -> li
             if not body or not re.search(r"[A-Za-z]", body):
                 continue
             key = _signal_key(body)
-            shown = job + ": " + body
+            shown = neutralize(job, 120) + ": " + body
             if _GENERIC.match(body):
                 kind = "generic"
             elif _strong_evidence(body):
@@ -226,9 +228,28 @@ def reason_sentence(label: str | None, decided_by: str | None, passed_on_retry: 
     return "This run was labeled " + shown + "."
 
 
-def action_sentence(label: str | None) -> str:
-    """Fixed action for the label. Never copied from the log or the model."""
+def action_sentence(label: str | None, disagreement: bool) -> str:
+    """Fixed action for the label. A disagreement asks for a person, not the log."""
+    if disagreement:
+        return _REVIEW_ACTION
     return _ACTIONS.get(label or "", "Review the run.")
+
+
+def attribution_lines(
+    d3_label: str | None,
+    d3_confidence: float | None,
+    model_label: str | None,
+) -> tuple[str, str]:
+    """D3 keeps its own confidence. The model line never receives that number."""
+    d3_name = d3_label if d3_label in _DISPLAY else "n/a"
+    d3_line = "D3: " + d3_name
+    if d3_confidence is not None and d3_name != "n/a":
+        d3_line += f" ({d3_confidence:.4f})"
+    model_line = ""
+    if model_label:
+        model_name = model_label if model_label in _DISPLAY else "n/a"
+        model_line = "model: " + model_name
+    return d3_line, model_line
 
 
 def _context_header(
@@ -267,7 +288,10 @@ def build_message(
     *,
     final_label: str | None,
     decided_by: str | None,
-    confidence: float | None,
+    d3_label: str | None,
+    d3_confidence: float | None,
+    model_label: str | None,
+    disagreement: bool,
     run_url: str,
     passed_on_retry: bool,
     repo: str,
@@ -279,14 +303,15 @@ def build_message(
     job_logs: dict[str, str],
     model_suggestion: str,
 ) -> TriageMessage:
-    """Assemble the notification from structured fields and neutralized log lines."""
+    """Assemble the notification from structured fields and neutralized external text."""
     label = final_label or ""
     safe_lines = tuple(
         neutralize(line, KEY_LINE_LIMIT) for line in select_key_lines(job_logs) if line.strip()
     )
     suggestion = neutralize(model_suggestion, 200) if model_suggestion.strip() else ""
-    rendered_confidence = "n/a" if confidence is None else f"{confidence:.4f}"
+    rendered_confidence = "n/a" if d3_confidence is None else f"{d3_confidence:.4f}"
     safe_url = run_url if run_url.startswith("https://") and _MENTION.search(run_url) is None else ""
+    d3_line, model_line = attribution_lines(d3_label, d3_confidence, model_label or None)
     return TriageMessage(
         final_label=label or "n/a",
         decided_by=decided_by or "n/a",
@@ -303,8 +328,11 @@ def build_message(
             attempts=attempts,
             passed_on_retry=passed_on_retry,
         ),
-        action=action_sentence(label),
+        action=action_sentence(label, disagreement),
         model_suggestion=suggestion,
+        d3_line=d3_line,
+        model_line=model_line,
+        disagreement=disagreement,
     )
 
 
@@ -312,14 +340,25 @@ def render_slack_message(message: TriageMessage) -> str:
     """One Slack message. Bold is only our template; log lines stay plain."""
 
     def assemble(lines: tuple[str, ...], suggestion: str) -> str:
+        title = BOT_PREFIX + " " + _bold_label(message.final_label)
+        if message.disagreement:
+            title += " — uncertain, needs human review"
         parts = [
-            BOT_PREFIX + " " + _bold_label(message.final_label),
+            title,
             message.header,
             "",
-            message.reason + " (confidence " + message.confidence + ")",
-            "",
-            "**Action:** " + message.action,
+            message.d3_line,
         ]
+        if message.model_line:
+            parts.append(message.model_line)
+        parts.extend(
+            [
+                "",
+                message.reason,
+                "",
+                "**Action:** " + message.action,
+            ]
+        )
         if suggestion:
             parts.append("Model suggestion: " + suggestion)
         parts.append("")
@@ -350,11 +389,13 @@ def render_text(message: TriageMessage) -> str:
 
 def render_slack_blocks(message: TriageMessage) -> list[dict]:
     """Block Kit for a later webhook. Key lines and the suggestion stay plain_text."""
-    summary = (
-        BOT_PREFIX + " " + _mrkdwn_label(message.final_label) + "\n"
-        + message.header + "\n"
-        + message.reason + " (confidence " + message.confidence + ")"
-    )
+    title = BOT_PREFIX + " " + _mrkdwn_label(message.final_label)
+    if message.disagreement:
+        title += " — uncertain, needs human review"
+    summary = title + "\n" + message.header + "\n" + message.d3_line
+    if message.model_line:
+        summary += "\n" + message.model_line
+    summary += "\n" + message.reason
     key_text = "\n".join(
         str(index) + ". " + line for index, line in enumerate(message.key_lines, start=1)
     ) or "(none)"
