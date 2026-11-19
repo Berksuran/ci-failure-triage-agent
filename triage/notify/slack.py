@@ -24,8 +24,9 @@ ALLOWED_TOOL = "slack_send_message"
 # channel_id is the destination, message is our text, and unfurl_app_links
 # stays false so a URL cannot expand into an app preview. thread_ts would
 # reply in a thread, reply_broadcast would also post to the channel, and
-# draft_id would delete a draft. None of those may be chosen by log text,
-# so any key outside this whitelist is rejected before a call.
+# draft_id would delete a draft. A follow-up is a separate message, so
+# thread_ts stays off this list. Any key outside the whitelist is rejected
+# before a call, and log text cannot add one.
 ARGUMENT_WHITELIST = frozenset(("channel_id", "message", "unfurl_app_links"))
 _SECRET = re.compile(r"\bxox[baprs]-[A-Za-z0-9-]+\b|(Bearer\s+)\S+", re.I)
 
@@ -128,17 +129,26 @@ def _receipt(result) -> str:
     return _redact(body)[:400]
 
 
+async def deliver_message(message_text: str, *, send: bool) -> str:
+    """Post one whitelist-built message. Dry-run returns the preview and does not connect."""
+    arguments = build_arguments(message_text, _channel_id())
+    preview = _argument_text(arguments)
+    if not send:
+        return "DRY-RUN, nothing sent\n" + preview
+    receipt = await _post(arguments)
+    sent = "SENT via " + ALLOWED_TOOL
+    if receipt:
+        sent += "\n" + receipt
+    return sent
+
+
 class SlackNotifier:
     async def notify(self, message: TriageMessage, *, send: bool) -> str:
-        arguments = build_arguments(render_slack_message(message), _channel_id())
-        preview = _argument_text(arguments)
-        if not send:
-            return "DRY-RUN, nothing sent\n" + preview
-        receipt = await _post(arguments)
-        sent = "SENT via " + ALLOWED_TOOL
-        if receipt:
-            sent += "\n" + receipt
-        return sent
+        return await deliver_message(render_slack_message(message), send=send)
+
+    async def post_text(self, message_text: str, *, send: bool) -> str:
+        """Short follow-up. The text is a fixed template, and the whitelist is unchanged."""
+        return await deliver_message(message_text, send=send)
 
 
 async def _post(arguments: dict) -> str:

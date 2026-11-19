@@ -64,6 +64,7 @@ _ACTIONS = {
     "real_bug": "Inspect the failing step.",
 }
 _REVIEW_ACTION = "Review manually."
+_ENUM_LABELS = frozenset(("infra", "real_bug", "flaky"))
 
 
 @dataclass(frozen=True)
@@ -218,6 +219,30 @@ def attempt_phrase(attempts: list[int], passed_on_retry: bool) -> str:
     return "attempts unknown"
 
 
+def _normalize_ws(text: str) -> str:
+    return " ".join(text.replace("\ufeff", "").split())
+
+
+def grounded_key_lines(model_lines: list[str], job_logs: dict[str, str], limit: int = MAX_KEY_LINES) -> list[str]:
+    """Model lines that occur in the log. Whitespace is collapsed before the match."""
+    haystack = _normalize_ws("\n".join(job_logs.values()))
+    grounded: list[str] = []
+    for line in model_lines:
+        needle = _normalize_ws(line)
+        if not needle or needle not in haystack:
+            continue
+        grounded.append(line)
+        if len(grounded) == limit:
+            break
+    return grounded
+
+
+def disagreement_sentence(model_label: str | None) -> str:
+    """Fixed text. The leaned label is an enum value, never a string from the log."""
+    lean = model_label if model_label in _ENUM_LABELS else "unknown"
+    return "D3 and the escalation model disagree (the model leans " + lean + "). A human should check."
+
+
 def reason_sentence(label: str | None, decided_by: str | None, passed_on_retry: bool) -> str:
     """One fixed sentence. It does not include a threshold or any log text."""
     key = (label or "", decided_by or "", bool(passed_on_retry))
@@ -302,12 +327,14 @@ def build_message(
     attempts: list[int],
     job_logs: dict[str, str],
     model_suggestion: str,
+    model_key_lines: list[str] | None = None,
 ) -> TriageMessage:
     """Assemble the notification from structured fields and neutralized external text."""
     label = final_label or ""
-    safe_lines = tuple(
-        neutralize(line, KEY_LINE_LIMIT) for line in select_key_lines(job_logs) if line.strip()
-    )
+    chosen = grounded_key_lines(model_key_lines or [], job_logs)
+    if not chosen:
+        chosen = select_key_lines(job_logs)
+    safe_lines = tuple(neutralize(line, KEY_LINE_LIMIT) for line in chosen if line.strip())
     suggestion = neutralize(model_suggestion, 200) if model_suggestion.strip() else ""
     rendered_confidence = "n/a" if d3_confidence is None else f"{d3_confidence:.4f}"
     safe_url = run_url if run_url.startswith("https://") and _MENTION.search(run_url) is None else ""
@@ -317,7 +344,7 @@ def build_message(
         decided_by=decided_by or "n/a",
         confidence=rendered_confidence,
         run_url=safe_url,
-        reason=reason_sentence(label, decided_by, passed_on_retry),
+        reason=disagreement_sentence(model_label) if disagreement else reason_sentence(label, decided_by, passed_on_retry),
         key_lines=safe_lines,
         header=_context_header(
             repo=repo,

@@ -3,3 +3,5 @@ __pycache__/
 *.py[cod]
 .env
 data/raw/
+data/state.dry.sqlite*
+data/state.send.sqlite*

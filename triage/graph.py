@@ -408,6 +408,7 @@ async def notify(state: TriageState, runtime: Runtime) -> dict:
     verdict = state.get("llm_verdict") or {}
     suggestion = str(verdict.get("suggested_action") or "") if verdict else ""
     model_label = str(verdict.get("label") or "") if verdict else ""
+    model_lines = [str(line) for line in (verdict.get("key_lines") or [])] if verdict else []
     shared = {
         "final_label": state.get("final_label"),
         "decided_by": state.get("decided_by"),
@@ -429,6 +430,7 @@ async def notify(state: TriageState, runtime: Runtime) -> dict:
             run_id=state.get("run_ref") or "",
             attempts=[],
             job_logs={},
+            model_key_lines=model_lines,
         )
     else:
         message = build_message(
@@ -442,6 +444,7 @@ async def notify(state: TriageState, runtime: Runtime) -> dict:
             run_id=event.run_id,
             attempts=list(event.attempts.attempts),
             job_logs=event.job_logs,
+            model_key_lines=model_lines,
         )
     notifier = None if runtime.context is None else runtime.context.get("notifier")
     send = False if runtime.context is None else bool(runtime.context.get("send"))
