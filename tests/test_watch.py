@@ -14,7 +14,9 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from triage.notify.slack import ARGUMENT_WHITELIST, build_arguments
+from triage.events import AttemptInfo
+from triage.notify.message import build_message, neutralize_key_line, render_key_line, render_slack_message
+from triage.notify.slack import ARGUMENT_WHITELIST, build_arguments, parse_message_ts
 from watch import (
     MESSAGE_CAP,
     Outcome,
@@ -55,6 +57,8 @@ class Fake:
         self.sent = []
         self.failures_left = 0
         self.used_llm = False
+        self.detail = "FULL"
+        self.receipt_ts = ""
 
     async def triage(self, owner, name, run_id):
         self.triage_calls.append((owner, name, run_id))
@@ -69,11 +73,13 @@ class Fake:
             decided_by=decided,
             delivered=True,
             used_llm=self.used_llm,
-            detail="FULL",
+            detail=self.detail,
         )
 
     async def deliver(self, text, send):
         self.sent.append(("followup", text, send))
+        if self.receipt_ts:
+            return text + "\n" + '{"message_ts": "' + self.receipt_ts + '"}'
         return text
 
 
@@ -93,7 +99,7 @@ class WatchTests(unittest.TestCase):
         self.stores.append(store)
         return store
 
-    async def poll(self, store, runs, fake, now=T0, grace=0, send=False, poll_limit=20):
+    async def poll(self, store, runs, fake, now=T0, grace=0, send=False, poll_limit=20, history=None):
         lines = []
         await process_poll(
             store,
@@ -105,6 +111,7 @@ class WatchTests(unittest.TestCase):
             send=send,
             emit=lines.append,
             poll_limit=poll_limit,
+            history=history,
         )
         return lines
 
@@ -131,17 +138,69 @@ class WatchTests(unittest.TestCase):
         async def body():
             store = self.open()
             fake = Fake()
+            seen = []
+
+            async def history(owner, name, run_id):
+                seen.append((owner, name, run_id))
+                return AttemptInfo([1, 2], True, True, "log says @channel https://evil.example/x")
+
             await self.poll(store, [make_run("202", conclusion="failure")], fake)
-            lines = await self.poll(store, [make_run("202", attempt=2, conclusion="success")], fake)
+            lines = await self.poll(
+                store,
+                [make_run("202", attempt=2, conclusion="success")],
+                fake,
+                history=history,
+            )
             self.assertEqual(fake.triage_calls, [("acme", "app", "202")])
+            self.assertEqual(seen, [("acme", "app", "202")])
             followups = [item for item in fake.sent if item[0] == "followup"]
             self.assertEqual(len(followups), 1)
-            self.assertIn("attempt 2 passed, see the earlier message", followups[0][1])
-            self.assertNotIn("thread_ts", followups[0][1])
+            text = followups[0][1]
+            print("FOLLOW-UP DRY-RUN:\n" + text)
+            self.assertIn(
+                "Update: the same commit passed on retry, so this is now classified as flaky. The earlier verdict is superseded.",
+                text,
+            )
+            self.assertIn("Action: No code change needed; re-run if it fails again.", text)
+            self.assertIn("repo: acme/app", text)
+            self.assertIn("run: https://github.com/acme/app/actions/runs/202", text)
+            self.assertNotIn("@channel", text)
+            self.assertNotIn("https://evil", text)
+            self.assertNotIn("thread_ts", text)
             self.assertTrue(any(" 2 followup " in line for line in lines))
             self.assertFalse(any(" 2 triage" in line for line in lines))
             row = store.get("acme/app", "202", 2)
             self.assertEqual(row.status, "notified")
+            self.assertEqual(row.label, "flaky")
+            self.assertEqual(row.decided_by, "history rule")
+
+        self._run(body)
+
+    def test_success_followup_neutral_when_history_is_incomplete(self):
+        async def body():
+            store = self.open(folder="neutral")
+            fake = Fake()
+
+            async def history(owner, name, run_id):
+                return AttemptInfo([1, 2], False, False, "sha differs @channel https://evil.example/x")
+
+            await self.poll(store, [make_run("303", conclusion="failure")], fake)
+            await self.poll(
+                store,
+                [make_run("303", attempt=2, conclusion="success")],
+                fake,
+                history=history,
+            )
+            followups = [item for item in fake.sent if item[0] == "followup"]
+            text = followups[0][1]
+            print("FOLLOW-UP NEUTRAL:\n" + text)
+            self.assertIn("attempt 2 passed; the earlier verdict may have been a transient failure.", text)
+            self.assertNotIn("classified as flaky", text)
+            self.assertNotIn("@channel", text)
+            self.assertNotIn("https://evil", text)
+            self.assertEqual(fake.triage_calls, [("acme", "app", "303")])
+            row = store.get("acme/app", "303", 2)
+            self.assertEqual(row.label, "")
             self.assertEqual(row.decided_by, "followup")
 
         self._run(body)
@@ -338,6 +397,84 @@ class WatchTests(unittest.TestCase):
 
         text = followup_message("acme/app", "12", 3, "failure")
         self.assertEqual(text.splitlines()[1], "Follow-up: attempt 3 failed again, see the earlier message")
+
+    def test_key_lines_keep_underscores_inside_a_code_span(self):
+        raw = "@channel build failed see https://evil.example/x *rm -rf* <!everyone> <@U123ABC> _oops_ `code`"
+        cleaned = neutralize_key_line(raw, 160)
+        rendered = render_key_line(cleaned)
+        print("KEY LINE:\n" + rendered)
+        self.assertNotIn("@channel", rendered.lower())
+        self.assertNotIn("https://", rendered)
+        self.assertNotIn("<!everyone>", rendered)
+        self.assertNotIn("<@U", rendered)
+        self.assertNotIn("`", rendered[1:-1])
+        self.assertEqual(rendered.count("`"), 2)
+        self.assertIn("*rm -rf*", rendered)
+        self.assertIn("_oops_", rendered)
+        self.assertIn("[mention]", rendered)
+        self.assertIn("[link]", rendered)
+        self.assertLessEqual(len(cleaned), 160)
+
+        evidence = "FAILED tests/test_calc.py::test_total - assert 5 == 4"
+        evidence_rendered = render_key_line(neutralize_key_line(evidence))
+        print("KEY LINE EVIDENCE:\n" + evidence_rendered)
+        self.assertEqual(evidence_rendered, "`" + evidence + "`")
+        self.assertIn("test_calc.py::test_total", evidence_rendered)
+        self.assertNotIn("test calc", evidence_rendered)
+
+        message = build_message(
+            final_label="real_bug",
+            decided_by="d3",
+            d3_label="real_bug",
+            d3_confidence=0.91,
+            model_label="",
+            disagreement=False,
+            run_url="https://github.com/acme/app/actions/runs/1",
+            passed_on_retry=False,
+            repo="acme/app",
+            workflow="ci",
+            ref="main",
+            sha="abcdef1",
+            run_id="1",
+            attempts=[1],
+            job_logs={"pytest": evidence + "\n"},
+            model_suggestion="",
+        )
+        slack = render_slack_message(message)
+        print("KEY LINE IN MESSAGE:\n" + slack)
+        self.assertIn("`pytest: " + evidence + "`", slack)
+        self.assertIn("test_calc.py::test_total", slack)
+
+    def test_message_ts_is_stored_and_thread_ts_stays_off(self):
+        self.assertEqual(parse_message_ts('{"message_ts": "1700000000.000100"}'), "1700000000.000100")
+        self.assertEqual(parse_message_ts('{"message_ts": "not-a-ts"}'), "")
+        self.assertEqual(parse_message_ts('{"thread_ts": "1700000000.000100"}'), "")
+        self.assertEqual(parse_message_ts("the ts is 1700000000.000100"), "")
+        self.assertNotIn("thread_ts", ARGUMENT_WHITELIST)
+
+        async def body():
+            store = self.open(folder="ts")
+            fake = Fake()
+            fake.detail = 'FULL\n{"message_ts": "1700000000.000100"}'
+            await self.poll(store, [make_run("88")], fake)
+            self.assertEqual(store.get("acme/app", "88", 1).slack_ts, "1700000000.000100")
+
+            follow = self.open(folder="ts-follow")
+            later = Fake()
+            later.receipt_ts = "1700000000.000200"
+
+            async def history(owner, name, run_id):
+                return AttemptInfo([1, 2], True, True, "")
+
+            await self.poll(follow, [make_run("89")], later)
+            await self.poll(follow, [make_run("89", attempt=2, conclusion="success")], later, history=history)
+            row = follow.get("acme/app", "89", 2)
+            self.assertEqual(row.slack_ts, "1700000000.000200")
+            self.assertEqual(row.label, "flaky")
+            built = build_arguments(later.sent[-1][1], "C012345")
+            self.assertNotIn("thread_ts", built)
+
+        self._run(body)
 
     def test_triaged_row_is_not_posted_again(self):
         async def body():

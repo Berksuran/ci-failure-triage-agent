@@ -29,6 +29,7 @@ ALLOWED_TOOL = "slack_send_message"
 # before a call, and log text cannot add one.
 ARGUMENT_WHITELIST = frozenset(("channel_id", "message", "unfurl_app_links"))
 _SECRET = re.compile(r"\bxox[baprs]-[A-Za-z0-9-]+\b|(Bearer\s+)\S+", re.I)
+_MESSAGE_TS = re.compile(r"^\d+\.\d+$")
 
 
 def _redact(text: str) -> str:
@@ -113,6 +114,54 @@ def _argument_text(arguments: dict) -> str:
     return "tool: " + ALLOWED_TOOL + "\narguments:\n" + json.dumps(printable, indent=2, ensure_ascii=False)
 
 
+def _valid_message_ts(value: object) -> str:
+    if isinstance(value, str) and _MESSAGE_TS.fullmatch(value):
+        return value
+    return ""
+
+
+def parse_message_ts(text: str) -> str:
+    """Read message_ts from a JSON object. Prose and other fields are ignored."""
+    if not text:
+        return ""
+    candidates = [text.strip()]
+    candidates.extend(line.strip() for line in text.splitlines())
+    for candidate in candidates:
+        if not candidate.startswith("{"):
+            continue
+        try:
+            payload = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict):
+            found = _valid_message_ts(payload.get("message_ts"))
+            if found:
+                return found
+    return ""
+
+
+def message_ts_from_result(result) -> str:
+    """Strict JSON only. A timestamp written as ordinary text is not accepted."""
+    chunks: list[str] = []
+    for block in result.content or []:
+        text = getattr(block, "text", "") or ""
+        if text.strip():
+            chunks.append(text.strip())
+    structured = getattr(result, "structuredContent", None)
+    if structured is None:
+        structured = getattr(result, "structured_content", None)
+    found = ""
+    for text in chunks:
+        found = parse_message_ts(text)
+        if found:
+            return found
+    if isinstance(structured, dict):
+        return _valid_message_ts(structured.get("message_ts"))
+    if isinstance(structured, str):
+        return parse_message_ts(structured)
+    return ""
+
+
 def _receipt(result) -> str:
     """Id or timestamp from the tool result. Secrets are redacted."""
     chunks: list[str] = []
@@ -185,4 +234,8 @@ async def _post(arguments: dict) -> str:
     if getattr(result, "is_error", False):
         body = " ".join(getattr(block, "text", "") or "" for block in (result.content or []))
         raise RuntimeError("Slack send failed: " + _redact(body or "tool reported an error"))
-    return _receipt(result)
+    receipt = _receipt(result)
+    ts = message_ts_from_result(result)
+    if ts:
+        receipt = (receipt + "\n" if receipt else "") + json.dumps({"message_ts": ts})
+    return receipt

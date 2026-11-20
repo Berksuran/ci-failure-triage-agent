@@ -304,6 +304,29 @@ class GitHubActionsSource:
     def __init__(self, session: ClientSession):
         self._session = session
 
+    async def read_history(self, owner: str, repo: str, run_id: int) -> AttemptInfo:
+        """Jobs and the workflow run only. No logs and no model call.
+
+        passed_on_retry is true only when the latest attempt succeeded, attempt
+        1 has a failed job, and every job head_sha matches the run.
+        """
+        jobs, error, truncated = await _list_jobs(self._session, owner, repo, run_id)
+        if error or jobs is None:
+            return AttemptInfo([], False, False, "Could not list jobs, so passed_on_retry is false.")
+        payload, run_error = await _call_json(
+            self._session,
+            "actions_get",
+            {
+                "method": "get_workflow_run",
+                "owner": owner,
+                "repo": repo,
+                "resource_id": str(run_id),
+            },
+            60,
+        )
+        run = _run_from_payload(payload) if payload else None
+        return _history(run, jobs, run_error, truncated)
+
     async def fetch(self, run_ref: str) -> FailureEvent:
         owner, repo, run_id = parse_github_run(run_ref)
         jobs, error, truncated = await _list_jobs(self._session, owner, repo, run_id)

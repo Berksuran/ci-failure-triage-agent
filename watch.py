@@ -18,9 +18,10 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from triage.events import AttemptInfo
 from triage.graph import build_graph
 from triage.mcp_session import open_github_session
-from triage.notify.slack import SlackNotifier
+from triage.notify.slack import SlackNotifier, parse_message_ts
 from triage.sources.github_actions import GitHubActionsSource, parse_github_run
 from watcher.poller import ObservedRun, PollError, list_completed_runs
 from watcher.state import Store, as_utc, iso
@@ -77,19 +78,34 @@ def split_slug(slug: str) -> tuple[str, str]:
     return owner, name
 
 
-def followup_message(slug: str, run_id: str, attempt: int, conclusion: str) -> str:
-    """One fixed sentence. Identifiers are checked, and no GitHub text is copied in."""
+def followup_message(slug: str, run_id: str, attempt: int, conclusion: str, *, passed_on_retry: bool = False) -> str:
+    """Fixed sentences only. The label word is not taken from a log or a GitHub field."""
     if _SLUG.fullmatch(slug) is None or _RUN_ID.fullmatch(run_id) is None:
         raise ValueError("follow-up identifiers were rejected")
     if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 2 or attempt > 1000:
         raise ValueError("follow-up attempt was rejected")
     if conclusion in FAILURES:
-        sentence = "attempt " + str(attempt) + " failed again, see the earlier message"
-    elif conclusion == "success":
-        sentence = "attempt " + str(attempt) + " passed, see the earlier message"
-    else:
+        sentence = "Follow-up: attempt " + str(attempt) + " failed again, see the earlier message"
+        return "[CI triage bot]\n" + sentence + "\nrepo: " + slug + "\nrun: " + run_id
+    if conclusion != "success":
         raise ValueError("follow-up conclusion was rejected")
-    return "[CI triage bot]\nFollow-up: " + sentence + "\nrepo: " + slug + "\nrun: " + run_id
+    link = "https://github.com/" + slug + "/actions/runs/" + run_id
+    if passed_on_retry:
+        lines = [
+            "[CI triage bot]",
+            "Update: the same commit passed on retry, so this is now classified as flaky. The earlier verdict is superseded.",
+            "repo: " + slug,
+            "run: " + link,
+            "Action: No code change needed; re-run if it fails again.",
+        ]
+        return "\n".join(lines)
+    lines = [
+        "[CI triage bot]",
+        "attempt " + str(attempt) + " passed; the earlier verdict may have been a transient failure.",
+        "repo: " + slug,
+        "run: " + link,
+    ]
+    return "\n".join(lines)
 
 
 def _session_broken(text: str) -> bool:
@@ -177,6 +193,7 @@ async def process_poll(
     message_cap: int = MESSAGE_CAP,
     escalation_cap: int = ESCALATION_CAP,
     max_retries: int = MAX_RETRIES,
+    history=None,
 ) -> None:
     """Handle one poll. Already finished rows stay quiet so a restart does not repeat them."""
     now = as_utc(now)
@@ -204,6 +221,7 @@ async def process_poll(
             message_cap=message_cap,
             escalation_cap=escalation_cap,
             max_retries=max_retries,
+            history=history,
         )
 
 
@@ -220,10 +238,11 @@ async def _handle(
     message_cap: int,
     escalation_cap: int,
     max_retries: int,
+    history,
 ) -> None:
     row = store.get(run.slug, run.run_id, run.attempt)
     if row is not None and row.status == "triaged":
-        _finish_recorded(store, run, row.label, row.decided_by, now, send, emit)
+        _finish_recorded(store, run, row.label, row.decided_by, now, send, emit, slack_ts=row.slack_ts)
         return
     if run.conclusion == "success" and run.attempt == 1:
         _save(store, run, now, status="skipped", last_error="green")
@@ -236,7 +255,17 @@ async def _handle(
         return
 
     if run.attempt > 1 and store.earlier_notified(run.slug, run.run_id, run.attempt):
-        await _followup(store, run, deliver, now=now, send=send, emit=emit, message_cap=message_cap, max_retries=max_retries)
+        await _followup(
+            store,
+            run,
+            deliver,
+            history,
+            now=now,
+            send=send,
+            emit=emit,
+            message_cap=message_cap,
+            max_retries=max_retries,
+        )
         return
     if run.attempt > 1:
         for previous in store.supersede_seen(run.slug, run.run_id, run.attempt, now):
@@ -292,7 +321,16 @@ async def _handle(
     )
 
 
-def _finish_recorded(store: Store, run: ObservedRun, label: str, decided_by: str, now: datetime, send: bool, emit) -> None:
+def _finish_recorded(
+    store: Store,
+    run: ObservedRun,
+    label: str,
+    decided_by: str,
+    now: datetime,
+    send: bool,
+    emit,
+    slack_ts: str = "",
+) -> None:
     """A crash left the label stored after the graph had already posted. Do not post again."""
     store.record("message", now)
     _save(
@@ -303,32 +341,66 @@ def _finish_recorded(store: Store, run: ObservedRun, label: str, decided_by: str
         label=label,
         decided_by=decided_by,
         notified_at=iso(now),
+        slack_ts=slack_ts,
     )
     action = "sent" if send else "dry-run"
     emit(format_line(now, run.slug, run.run_id, run.attempt, action, "recorded after restart"))
 
 
-async def _followup(store, run, deliver, *, now, send, emit, message_cap, max_retries) -> None:
+async def _load_history(history, run: ObservedRun) -> AttemptInfo:
+    """Read-only retry check. A failed read is incomplete history, not a model call."""
+    if history is None:
+        return AttemptInfo([], False, False, "")
+    try:
+        info = await history(run.owner, run.name, run.run_id)
+    except Exception as exc:
+        text = redact(type(exc).__name__ + ": " + str(exc))
+        if _session_broken(text):
+            raise StreamDropped(text) from exc
+        return AttemptInfo([], False, False, "")
+    if not isinstance(info, AttemptInfo):
+        return AttemptInfo([], False, False, "")
+    return info
+
+
+async def _followup(store, run, deliver, history, *, now, send, emit, message_cap, max_retries) -> None:
     if store.count_recent("message", now) >= message_cap:
         _save(store, run, now, status="seen", retry_count=_retry_of(store, run), last_error="message cap")
         emit(format_line(now, run.slug, run.run_id, run.attempt, "skip", "message cap " + str(message_cap) + " per hour"))
         return
+    passed = False
+    label = ""
+    decided_by = "followup"
+    if run.conclusion == "success":
+        info = await _load_history(history, run)
+        passed = bool(info.passed_on_retry)
+        if passed:
+            label = "flaky"
+            decided_by = "history rule"
     try:
-        text = followup_message(run.slug, run.run_id, run.attempt, run.conclusion)
+        text = followup_message(run.slug, run.run_id, run.attempt, run.conclusion, passed_on_retry=passed)
         detail = await deliver(text, send)
     except Exception as exc:
         _fail(store, run, now, redact(type(exc).__name__ + ": " + str(exc)), emit, max_retries)
         return
     store.record("message", now)
+    slack_ts = parse_message_ts(str(detail or ""))
     _save(
         store,
         run,
         now,
         status="notified",
-        decided_by="followup",
+        label=label,
+        decided_by=decided_by,
         notified_at=iso(now),
+        slack_ts=slack_ts,
     )
-    emit(format_line(now, run.slug, run.run_id, run.attempt, "followup", "sent" if send else "dry-run"))
+    reason = "sent" if send else "dry-run"
+    if decided_by == "history rule":
+        reason += " label=flaky decided_by=history rule"
+    elif run.conclusion == "success":
+        reason += " retry not confirmed"
+    emit(format_line(now, run.slug, run.run_id, run.attempt, "followup", reason))
     if detail:
         emit(str(detail))
 
@@ -367,6 +439,7 @@ async def _triage(store, run, triage, *, now, send, emit, message_cap, escalatio
     if outcome.ok and outcome.delivered and outcome.label in LABELS:
         # triaged is durable before the notified write. A crash in between
         # resumes at notified and does not call the graph or Slack again.
+        slack_ts = parse_message_ts(outcome.detail or "")
         _save(
             store,
             run,
@@ -374,6 +447,7 @@ async def _triage(store, run, triage, *, now, send, emit, message_cap, escalatio
             status="triaged",
             label=outcome.label,
             decided_by=outcome.decided_by,
+            slack_ts=slack_ts,
         )
         store.record("message", now)
         _save(
@@ -384,6 +458,7 @@ async def _triage(store, run, triage, *, now, send, emit, message_cap, escalatio
             label=outcome.label,
             decided_by=outcome.decided_by,
             notified_at=iso(now),
+            slack_ts=slack_ts,
         )
         action = "sent" if send else "dry-run"
         emit(
@@ -488,6 +563,10 @@ async def _session_loop(session, store, repos, notifier, stop, args) -> None:
         async def deliver(text: str, sending: bool) -> str:
             return await notifier.post_text(text, send=sending)
 
+        async def history(owner: str, name: str, run_id: str) -> AttemptInfo:
+            source = GitHubActionsSource(session)
+            return await source.read_history(owner, name, int(run_id))
+
         await process_poll(
             store,
             runs,
@@ -497,6 +576,7 @@ async def _session_loop(session, store, repos, notifier, stop, args) -> None:
             grace=args.grace,
             send=send,
             emit=lambda line: print(line, flush=True),
+            history=history,
         )
         if args.once or stop.is_set():
             return

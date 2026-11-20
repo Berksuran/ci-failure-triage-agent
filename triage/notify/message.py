@@ -1,8 +1,9 @@
 """Platform-neutral triage message, a Slack message, and Block Kit.
 
 The reason, the action, and the header are fixed templates. Key lines and a
-model suggestion are untrusted: they are neutralized and cannot become a
-mention, a link, or markdown, and they cannot choose a channel or a tool.
+model suggestion are untrusted: they cannot become a mention, a link, or a
+tool. A key line is an inline code span, so underscores and asterisks stay
+visible and do not format the message.
 
 slack_send_message.message expects standard markdown (**bold**, _italic_,
 `code`, links), not Slack mrkdwn, and one text element is limited to 5000
@@ -83,17 +84,40 @@ class TriageMessage:
     disagreement: bool
 
 
-def neutralize(text: str, limit: int) -> str:
-    """Turn log text into plain words. Mentions, links, and markdown are removed."""
+def _plain_placeholders(text: str) -> str:
+    """Mentions and links become placeholders. The rest of the line is kept."""
     cleaned = _MENTION.sub("[mention]", text)
     cleaned = _SLACK_LINK.sub("[link]", cleaned)
     cleaned = _URL.sub("[link]", cleaned)
     cleaned = _USER_ID.sub("[mention]", cleaned)
-    cleaned = _MRKDWN.sub(" ", cleaned)
+    return cleaned
+
+
+def neutralize(text: str, limit: int) -> str:
+    """Plain words for a header or a suggestion. Markdown characters are removed."""
+    cleaned = _MRKDWN.sub(" ", _plain_placeholders(text))
     cleaned = " ".join(cleaned.split())
     if len(cleaned) > limit:
         cleaned = cleaned[: limit - 3].rstrip() + "..."
     return cleaned
+
+
+def neutralize_key_line(text: str, limit: int = KEY_LINE_LIMIT) -> str:
+    """A log line safe to place inside one code span.
+
+    Backticks are removed so the line cannot close the span. Underscores,
+    asterisks, and "::" stay, because the span shows them as text.
+    """
+    cleaned = _plain_placeholders(text).replace("`", "")
+    cleaned = " ".join(cleaned.split())
+    if len(cleaned) > limit:
+        cleaned = cleaned[: limit - 3].rstrip() + "..."
+    return cleaned
+
+
+def render_key_line(line: str) -> str:
+    """Inline code span. The line already has no backticks."""
+    return "`" + line + "`"
 
 
 def _strip_log_chrome(line: str) -> str:
@@ -172,7 +196,7 @@ def select_key_lines(job_logs: dict[str, str], limit: int = MAX_KEY_LINES) -> li
             if not body or not re.search(r"[A-Za-z]", body):
                 continue
             key = _signal_key(body)
-            shown = neutralize(job, 120) + ": " + body
+            shown = neutralize_key_line(job, 120) + ": " + body
             if _GENERIC.match(body):
                 kind = "generic"
             elif _strong_evidence(body):
@@ -334,7 +358,7 @@ def build_message(
     chosen = grounded_key_lines(model_key_lines or [], job_logs)
     if not chosen:
         chosen = select_key_lines(job_logs)
-    safe_lines = tuple(neutralize(line, KEY_LINE_LIMIT) for line in chosen if line.strip())
+    safe_lines = tuple(neutralize_key_line(line) for line in chosen if line.strip())
     suggestion = neutralize(model_suggestion, 200) if model_suggestion.strip() else ""
     rendered_confidence = "n/a" if d3_confidence is None else f"{d3_confidence:.4f}"
     safe_url = run_url if run_url.startswith("https://") and _MENTION.search(run_url) is None else ""
@@ -364,7 +388,7 @@ def build_message(
 
 
 def render_slack_message(message: TriageMessage) -> str:
-    """One Slack message. Bold is only our template; log lines stay plain."""
+    """One Slack message. Bold is only our template; each key line is a code span."""
 
     def assemble(lines: tuple[str, ...], suggestion: str) -> str:
         title = BOT_PREFIX + " " + _bold_label(message.final_label)
@@ -394,7 +418,7 @@ def render_slack_message(message: TriageMessage) -> str:
         else:
             parts.append("Key lines:")
             for index, line in enumerate(lines, start=1):
-                parts.append(str(index) + ". " + line)
+                parts.append(str(index) + ". " + render_key_line(line))
         parts.append("")
         parts.append(message.run_url or "n/a")
         return "\n".join(parts)
