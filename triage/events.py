@@ -5,7 +5,7 @@ event because each CI system exposes retries differently, and the graph should
 not learn those shapes.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass
@@ -28,3 +28,4 @@ class FailureEvent:
     job_logs: dict[str, str]
     attempts: AttemptInfo
     fetch_note: str = ""
+    redactions: dict[str, int] = field(default_factory=dict)

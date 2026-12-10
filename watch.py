@@ -20,6 +20,7 @@ from dotenv import load_dotenv
 
 from triage.events import AttemptInfo
 from triage.graph import build_graph
+from triage.tracing import flush_tracing, format_trace, note_root, shutdown_tracing, tracing_line, triage_trace
 from triage.mcp_session import open_github_session
 from triage.notify.slack import SlackNotifier, parse_message_ts
 from triage.sources.azure_pipelines import (
@@ -154,24 +155,31 @@ async def _consume(app, run_ref: str, source, notifier, send: bool) -> Outcome:
     error = ""
     used_llm = False
     try:
-        async for chunk in app.astream(
-            {"run_ref": run_ref},
-            context={"source": source, "notifier": notifier, "send": send},
-            stream_mode="updates",
-        ):
-            for node_name, update in chunk.items():
-                if node_name == "escalate":
-                    used_llm = True
-                if update.get("final_label"):
-                    label = str(update["final_label"])
-                if update.get("decided_by"):
-                    decided_by = str(update["decided_by"])
-                if update.get("notification"):
-                    notification = str(update["notification"])
-                if update.get("error"):
-                    error = str(update["error"])
+        with triage_trace(run_ref) as (root, trace_id, timings):
+            async for chunk in app.astream(
+                {"run_ref": run_ref},
+                context={"source": source, "notifier": notifier, "send": send},
+                stream_mode="updates",
+            ):
+                for node_name, update in chunk.items():
+                    note_root(root, update)
+                    if node_name == "escalate":
+                        used_llm = True
+                    if update.get("final_label"):
+                        label = str(update["final_label"])
+                    if update.get("decided_by"):
+                        decided_by = str(update["decided_by"])
+                    if update.get("notification"):
+                        notification = str(update["notification"])
+                    if update.get("error"):
+                        error = str(update["error"])
+        traced = format_trace(trace_id, timings)
+        if traced:
+            print(traced, flush=True)
     except Exception as exc:
         return Outcome(ok=False, used_llm=used_llm, error=redact(type(exc).__name__ + ": " + str(exc)))
+    finally:
+        flush_tracing()
     delivered = bool(notification) and not notification.startswith("NOT SENT")
     ok = delivered and label in LABELS
     if not ok and not error:
@@ -720,6 +728,7 @@ async def amain(args) -> None:
     finally:
         store.release(os.getpid())
         store.close()
+        shutdown_tracing()
         print(format_line(datetime.now(timezone.utc), "watch", "-", 0, "stop", mode), flush=True)
 
 
@@ -727,6 +736,7 @@ def main() -> None:
     load_dotenv()
     parser = _build_parser()
     args = parser.parse_args()
+    print(tracing_line(), flush=True)
     if args.interval < 1:
         raise SystemExit("--interval must be at least 1 second")
     if args.grace < 0:
@@ -739,6 +749,8 @@ def main() -> None:
         print(format_line(datetime.now(timezone.utc), "watch", "-", 0, "stop", "interrupted"), flush=True)
     except SystemExit:
         raise
+    finally:
+        shutdown_tracing()
 
 
 if __name__ == "__main__":

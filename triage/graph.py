@@ -17,6 +17,7 @@ from pydantic_ai import Agent
 
 from triage.classifier import (
     CRITERIA_B,
+    D3_MODEL,
     D3_TIMEOUT_SECONDS,
     INSTRUCTIONS,
     ask_d3,
@@ -27,7 +28,8 @@ from triage.classifier import (
 from triage.events import FailureEvent
 from triage.notify.base import Notifier
 from triage.notify.message import build_message
-from triage.sources.base import FailureSource
+from triage.sources.base import FailureSource, format_redactions
+from triage.tracing import clip, observation, span_update
 from triage.state import TokenUsage, TriageState
 
 ESCALATION_MAX_CHARS = 60_000
@@ -225,7 +227,19 @@ async def load_event(state: TriageState, runtime: Runtime) -> dict:
     if source is None:
         return finish({"error": "No CI source is configured"})
     try:
-        event = await source.fetch(state.get("run_ref") or "")
+        with observation("fetch") as fetch_span:
+            event = await source.fetch(state.get("run_ref") or "")
+            span_update(
+                fetch_span,
+                output={
+                    "source": event.source,
+                    "repo": clip(event.repo, 200),
+                    "run_id": clip(str(event.run_id), 80),
+                    "jobs": len(event.job_logs),
+                    "chars": sum(len(text) for text in event.job_logs.values()),
+                    "fetch_note": clip(event.fetch_note, 200),
+                },
+            )
     except Exception as exc:
         return finish({"error": _reason(exc)})
     return finish({"event": event})
@@ -234,47 +248,99 @@ async def load_event(state: TriageState, runtime: Runtime) -> dict:
 def classify(state: TriageState) -> dict:
     started = time.perf_counter()
     compressed = compress(join_job_logs(_logs(state)))
-    with httpx.Client(timeout=D3_TIMEOUT_SECONDS) as client:
-        answer, error, _latency = ask_d3(client, compressed, INSTRUCTIONS, CRITERIA_B)
-    timings = {"classify": time.perf_counter() - started}
-    if error or answer is None:
-        return {"error": error or "D3 returned no answer", "timings": timings}
-    choice = answer.get("choice")
-    confidence = answer.get("confidence")
-    if choice not in CRITERIA_B or not isinstance(confidence, (int, float)):
-        return {"error": "D3 returned an incomplete answer", "timings": timings}
-    return {
-        "d3_label": choice,
-        "label": choice,
-        "probabilities": answer.get("probabilities"),
-        "confidence": float(confidence),
-        "timings": timings,
-    }
+    with observation("classify", as_type="generation", model=D3_MODEL) as gen:
+        with httpx.Client(timeout=D3_TIMEOUT_SECONDS) as client:
+            answer, error, _latency = ask_d3(client, compressed, INSTRUCTIONS, CRITERIA_B)
+        timings = {"classify": time.perf_counter() - started}
+        if error or answer is None:
+            span_update(gen, input={"chars": len(compressed)}, output={"error": True})
+            return {"error": error or "D3 returned no answer", "timings": timings}
+        choice = answer.get("choice")
+        confidence = answer.get("confidence")
+        if choice not in CRITERIA_B or not isinstance(confidence, (int, float)):
+            span_update(gen, input={"chars": len(compressed)}, output={"error": True})
+            return {"error": "D3 returned an incomplete answer", "timings": timings}
+        probabilities = answer.get("probabilities")
+        span_update(
+            gen,
+            input={"chars": len(compressed)},
+            output={
+                "label": choice,
+                "confidence": float(confidence),
+                "probabilities": probabilities if isinstance(probabilities, dict) else {},
+            },
+        )
+        return {
+            "d3_label": choice,
+            "label": choice,
+            "probabilities": probabilities,
+            "confidence": float(confidence),
+            "timings": timings,
+        }
 
 
 async def escalate(state: TriageState) -> dict:
     started = time.perf_counter()
-    try:
-        verdict, tokens = await run_escalation(join_job_logs(_logs(state)))
-    except Exception as exc:
+    text = join_job_logs(_logs(state))
+    model = os.getenv("ESCALATION_MODEL", "").strip() or "unknown"
+    with observation("escalate", as_type="generation", model=model) as gen:
+        try:
+            verdict, tokens = await run_escalation(text)
+        except Exception as exc:
+            span_update(gen, input={"chars": len(text)}, output={"error": True})
+            return {
+                "error": "Escalation failed: " + _reason(exc),
+                "timings": {"escalate": time.perf_counter() - started},
+            }
+        usage = tokens if isinstance(tokens, dict) else {}
+        lines = [clip(str(line), 120) for line in list(verdict.key_lines)[:5]]
+        span_update(
+            gen,
+            input={"chars": len(text)},
+            output={
+                "label": verdict.label,
+                "reasoning": clip(str(verdict.reasoning), 300),
+                "suggested_action": clip(str(verdict.suggested_action), 200),
+                "key_lines": lines,
+            },
+            usage_details={
+                "input_tokens": int(usage.get("input_tokens") or 0),
+                "output_tokens": int(usage.get("output_tokens") or 0),
+            },
+        )
         return {
-            "error": "Escalation failed: " + _reason(exc),
+            "llm_verdict": {
+                "label": verdict.label,
+                "key_lines": list(verdict.key_lines),
+                "reasoning": verdict.reasoning,
+                "suggested_action": verdict.suggested_action,
+            },
+            "token_usage": tokens,
             "timings": {"escalate": time.perf_counter() - started},
         }
-    return {
-        "llm_verdict": {
-            "label": verdict.label,
-            "key_lines": list(verdict.key_lines),
-            "reasoning": verdict.reasoning,
-            "suggested_action": verdict.suggested_action,
-        },
-        "token_usage": tokens,
-        "timings": {"escalate": time.perf_counter() - started},
-    }
 
 
 def finalize(state: TriageState) -> dict:
     started = time.perf_counter()
+    with observation("finalize") as span:
+        result = _finalize(state, started)
+        if result.get("final_label"):
+            span_update(
+                span,
+                output={
+                    "final_label": result.get("final_label"),
+                    "decided_by": result.get("decided_by"),
+                    "disagreement": bool(result.get("disagreement")),
+                    "confidence": state.get("confidence"),
+                    "threshold": current_threshold(),
+                },
+            )
+        else:
+            span_update(span, output={"error": True})
+        return result
+
+
+def _finalize(state: TriageState, started: float) -> dict:
     threshold = current_threshold()
     confidence = state.get("confidence")
     d3_label = state.get("d3_label")
@@ -335,6 +401,7 @@ def report(state: TriageState) -> dict:
         lines.append("logs: not available")
     if event and event.fetch_note:
         lines.append("fetch note: " + _ascii(event.fetch_note))
+    lines.append("redactions: " + format_redactions(event.redactions if event else {}))
 
     final_label = state.get("final_label")
     lines.append("final label: " + (str(final_label) if final_label else "n/a"))
@@ -427,8 +494,30 @@ def notify_refusal(state: TriageState) -> str | None:
     return None
 
 
+def _notify_status(text: str, send: bool, refused: bool) -> str:
+    if refused:
+        return "refused"
+    if text.startswith("NOT SENT"):
+        return "error"
+    if send:
+        return "sent"
+    return "dry-run"
+
+
 async def notify(state: TriageState, runtime: Runtime) -> dict:
     started = time.perf_counter()
+    with observation("notify") as span:
+        result = await _notify(state, runtime, started)
+        send = False if runtime.context is None else bool(runtime.context.get("send"))
+        refused = notify_refusal(state) is not None
+        span_update(
+            span,
+            output={"status": _notify_status(str(result.get("notification") or ""), send, refused)},
+        )
+        return result
+
+
+async def _notify(state: TriageState, runtime: Runtime, started: float) -> dict:
     refused = notify_refusal(state)
     if refused:
         return {

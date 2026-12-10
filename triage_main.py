@@ -9,6 +9,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from triage.graph import _reason, build_graph
+from triage.tracing import flush_tracing, format_trace, note_root, shutdown_tracing, tracing_line, triage_trace
 from triage.mcp_session import open_github_session
 from triage.notify.console import ConsoleNotifier
 from triage.notify.slack import SlackNotifier
@@ -49,23 +50,33 @@ async def run_graph(run_ref: str, label: str, notifier, send: bool, source) -> N
     report = None
     notification = None
     previous = time.perf_counter()
+    trace_id = ""
+    timings: list = []
     print(f"[STEP] source ready (+{previous - started:.2f}s)")
-    async for chunk in app.astream(
-        {"run_ref": run_ref},
-        context={"source": source, "notifier": notifier, "send": send},
-        stream_mode="updates",
-    ):
-        for node_name, update in chunk.items():
-            now = time.perf_counter()
-            keys = ", ".join(update)
-            facts = _trace_facts(update)
-            suffix = " " + facts if facts else ""
-            print(f"[STEP] {node_name} wrote {keys}{suffix} (+{now - previous:.2f}s)")
-            previous = now
-            if "report" in update:
-                report = update["report"]
-            if "notification" in update:
-                notification = update["notification"]
+    try:
+        with triage_trace(run_ref) as (root, trace_id, timings):
+            async for chunk in app.astream(
+                {"run_ref": run_ref},
+                context={"source": source, "notifier": notifier, "send": send},
+                stream_mode="updates",
+            ):
+                for node_name, update in chunk.items():
+                    note_root(root, update)
+                    now = time.perf_counter()
+                    keys = ", ".join(update)
+                    facts = _trace_facts(update)
+                    suffix = " " + facts if facts else ""
+                    print(f"[STEP] {node_name} wrote {keys}{suffix} (+{now - previous:.2f}s)")
+                    previous = now
+                    if "report" in update:
+                        report = update["report"]
+                    if "notification" in update:
+                        notification = update["notification"]
+        traced = format_trace(trace_id, timings)
+        if traced:
+            print(traced)
+    finally:
+        flush_tracing()
     print("-" * 70)
     print(report or "(no report)")
     print("-" * 70)
@@ -90,6 +101,7 @@ def main() -> None:
     parser.add_argument("--notify", choices=("console", "slack"), default="console")
     parser.add_argument("--send", action="store_true", help="Post to Slack. Without this flag, Slack is a dry-run.")
     args = parser.parse_args()
+    print(tracing_line(), flush=True)
     reject_for_source(args.source, args.run)
     if args.source == "azure":
         org, project, build_id = parse_azure_run(args.run)
@@ -108,6 +120,8 @@ def main() -> None:
     except Exception as exc:
         print("[ERROR] " + _reason(exc))
         raise SystemExit(1) from exc
+    finally:
+        shutdown_tracing()
 
 
 if __name__ == "__main__":

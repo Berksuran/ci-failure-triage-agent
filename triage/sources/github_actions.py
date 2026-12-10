@@ -13,6 +13,8 @@ import httpx
 from mcp import ClientSession
 
 from triage.events import AttemptInfo, FailureEvent
+from triage.sources.base import add_counts, scrub_secrets
+from triage.tracing import history_fields, observation, span_update
 
 PAGE_SIZE = 100
 MAX_PAGES = 10
@@ -363,11 +365,14 @@ class GitHubActionsSource:
         downloaded = await asyncio.gather(*(download(job) for job in failed))
         logs: dict[str, str] = {}
         notes: list[str] = []
+        redactions: dict[str, int] = {}
         for key, body, note in downloaded:
             if body is None:
                 notes.append(key + ": " + (note or "empty response"))
                 continue
-            logs[key] = body
+            cleaned, counts = scrub_secrets(body)
+            add_counts(redactions, counts)
+            logs[key] = cleaned
         fetch_note = " ".join(notes)
         if not logs:
             detail = fetch_note or "GitHub returned no log text"
@@ -385,7 +390,9 @@ class GitHubActionsSource:
             60,
         )
         run = _run_from_payload(payload) if payload else None
-        attempts = _history(run, jobs, run_error, truncated)
+        with observation("history") as hist:
+            attempts = _history(run, jobs, run_error, truncated)
+            span_update(hist, output=history_fields(attempts))
         html_url = ""
         if isinstance(run, dict) and isinstance(run.get("html_url"), str):
             html_url = run["html_url"]
@@ -411,4 +418,5 @@ class GitHubActionsSource:
             job_logs=logs,
             attempts=attempts,
             fetch_note=fetch_note,
+            redactions=redactions,
         )

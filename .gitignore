@@ -5,3 +5,4 @@ __pycache__/
 data/raw/
 data/state.dry.sqlite*
 data/state.send.sqlite*
+tests/test_privacy.py

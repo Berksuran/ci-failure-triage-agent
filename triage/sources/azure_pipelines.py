@@ -14,7 +14,9 @@ import httpx
 
 from triage.events import AttemptInfo, FailureEvent
 from triage.notify.message import neutralize_key_line
+from triage.sources.base import add_counts, scrub_secrets
 from triage.sources.github_actions import SourceFailure
+from triage.tracing import history_fields, observation, span_update
 from watcher.poller import ObservedRun, as_utc
 
 API_VERSION = "7.1"
@@ -394,6 +396,7 @@ class AzurePipelinesSource:
         if not jobs:
             raise SourceFailure("No failed jobs found for " + org + "/" + project + "/" + str(build_id))
         notes: list[str] = []
+        redactions: dict[str, int] = {}
         if len(jobs) > MAX_FAILED_JOBS:
             notes.append("Kept " + str(MAX_FAILED_JOBS) + " of " + str(len(jobs)) + " failed jobs.")
             jobs = jobs[:MAX_FAILED_JOBS]
@@ -405,7 +408,9 @@ class AzurePipelinesSource:
             if note:
                 notes.append(note)
             if text.strip():
-                logs[_job_key(job, tasks)] = text
+                cleaned, found = scrub_secrets(text)
+                add_counts(redactions, found)
+                logs[_job_key(job, tasks)] = cleaned
         if not logs:
             detail = " ".join(notes) or "Azure returned no log text"
             raise SourceFailure("Logs are not available. " + detail)
@@ -426,8 +431,10 @@ class AzurePipelinesSource:
                 + "/_build/results?buildId="
                 + str(build_id)
             )
-        history = _history()
-        history.attempts = _attempt_numbers(records)
+        with observation("history") as hist:
+            history = _history()
+            history.attempts = _attempt_numbers(records)
+            span_update(hist, output=history_fields(history))
         return FailureEvent(
             source="azure_pipelines",
             repo=org + "/" + project,
@@ -439,6 +446,7 @@ class AzurePipelinesSource:
             job_logs=logs,
             attempts=history,
             fetch_note=" ".join(notes),
+            redactions=redactions,
         )
 
 
