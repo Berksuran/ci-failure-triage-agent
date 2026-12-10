@@ -22,8 +22,13 @@ from triage.events import AttemptInfo
 from triage.graph import build_graph
 from triage.mcp_session import open_github_session
 from triage.notify.slack import SlackNotifier, parse_message_ts
+from triage.sources.azure_pipelines import (
+    AzurePipelinesSource,
+    _HISTORY_NOTE,
+    open_azure_client,
+)
 from triage.sources.github_actions import GitHubActionsSource, parse_github_run
-from watcher.poller import ObservedRun, PollError, list_completed_runs
+from watcher.poller import ObservedRun, PollError, list_azure_completed_runs, list_completed_runs
 from watcher.state import Store, as_utc, iso
 
 MESSAGE_CAP = 10
@@ -139,7 +144,10 @@ async def triage_run(session, notifier, send: bool, owner: str, name: str, run_i
     run_ref = owner + "/" + name + "/" + run_id
     parse_github_run(run_ref)
     app = build_graph()
-    source = GitHubActionsSource(session)
+    return await _consume(app, run_ref, GitHubActionsSource(session), notifier, send)
+
+
+async def _consume(app, run_ref: str, source, notifier, send: bool) -> Outcome:
     label = ""
     decided_by = ""
     notification = ""
@@ -177,6 +185,15 @@ async def triage_run(session, notifier, send: bool, owner: str, name: str, run_i
         error=redact(error),
         detail=notification,
     )
+
+
+async def triage_azure_run(client, notifier, send: bool, org: str, project: str, build_id: str) -> Outcome:
+    """Same graph as GitHub. The run reference is org/project/build_id and no token is sent."""
+    if _SLUG.fullmatch(org + "/" + project) is None or _RUN_ID.fullmatch(build_id) is None:
+        return Outcome(ok=False, error="run identity was rejected")
+    run_ref = org + "/" + project + "/" + build_id
+    app = build_graph()
+    return await _consume(app, run_ref, AzurePipelinesSource(client), notifier, send)
 
 
 async def process_poll(
@@ -513,9 +530,11 @@ def as_utc_text(text: str) -> datetime:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Watch GitHub Actions runs and triage new failures.")
-    parser.add_argument("--repo", action="append", required=True, help="owner/repo, repeat for more than one")
+    parser = argparse.ArgumentParser(description="Watch GitHub Actions or Azure Pipelines runs and triage new failures.")
+    parser.add_argument("--source", choices=("github", "azure"), default="github")
+    parser.add_argument("--repo", action="append", required=True, help="owner/repo, or org/project when --source azure")
     parser.add_argument("--interval", type=float, default=DEFAULT_INTERVAL, help="Seconds between polls (default 60)")
+    parser.add_argument("--limit", type=int, default=POLL_LIMIT, help="Maximum runs handled per poll (default 5)")
     parser.add_argument("--grace", type=float, default=DEFAULT_GRACE, help="Seconds to wait before the first triage (default 300)")
     parser.add_argument("--send", action="store_true", help="Post to Slack. Without this flag, the run is a dry-run.")
     parser.add_argument("--once", action="store_true", help="Poll one time and exit")
@@ -576,6 +595,56 @@ async def _session_loop(session, store, repos, notifier, stop, args) -> None:
             grace=args.grace,
             send=send,
             emit=lambda line: print(line, flush=True),
+            poll_limit=args.limit,
+            history=history,
+        )
+        if args.once or stop.is_set():
+            return
+        await _sleep(args.interval, stop)
+
+
+async def _azure_loop(client, store, repos, notifier, stop, args) -> None:
+    """Poll public Azure builds. Rows are stored as azure:org/project. No GitHub session is opened."""
+    send = bool(args.send)
+    while not stop.is_set():
+        now = datetime.now(timezone.utc)
+        if not store.renew(now, LEASE_SECONDS, os.getpid()):
+            print(format_line(now, "watch", "-", 0, "error", "lease lost"), flush=True)
+            stop.set()
+            return
+        runs: list[ObservedRun] = []
+        older = 0
+        for slug in repos:
+            org, name = split_slug(slug)
+            batch, count = await list_azure_completed_runs(client, org, name, store.cutoff)
+            runs.extend(batch)
+            older += count
+        print(
+            format_line(now, "watch", "-", 0, "poll", "checked=" + str(len(runs)) + " before_cutoff=" + str(older)),
+            flush=True,
+        )
+
+        async def triage(owner: str, name: str, run_id: str) -> Outcome:
+            fresh = datetime.now(timezone.utc)
+            store.renew(fresh, LEASE_SECONDS, os.getpid())
+            return await triage_azure_run(client, notifier, send, owner, name, run_id)
+
+        async def deliver(text: str, sending: bool) -> str:
+            return await notifier.post_text(text, send=sending)
+
+        async def history(owner: str, name: str, run_id: str) -> AttemptInfo:
+            return AttemptInfo([1], False, False, _HISTORY_NOTE)
+
+        await process_poll(
+            store,
+            runs,
+            triage,
+            deliver,
+            now=now,
+            grace=args.grace,
+            send=send,
+            emit=lambda line: print(line, flush=True),
+            poll_limit=args.limit,
             history=history,
         )
         if args.once or stop.is_set():
@@ -617,6 +686,8 @@ async def amain(args) -> None:
             "start",
             "mode="
             + mode
+            + " source="
+            + args.source
             + " repos="
             + ",".join(repos)
             + " interval="
@@ -631,8 +702,12 @@ async def amain(args) -> None:
     try:
         while not stop.is_set():
             try:
-                async with open_github_session() as session:
-                    await _session_loop(session, store, repos, notifier, stop, args)
+                if args.source == "azure":
+                    async with open_azure_client() as client:
+                        await _azure_loop(client, store, repos, notifier, stop, args)
+                else:
+                    async with open_github_session() as session:
+                        await _session_loop(session, store, repos, notifier, stop, args)
             except (PollError, StreamDropped) as exc:
                 now = datetime.now(timezone.utc)
                 print(format_line(now, "watch", "-", 0, "error", "reconnecting: " + redact(str(exc))), flush=True)
@@ -656,6 +731,8 @@ def main() -> None:
         raise SystemExit("--interval must be at least 1 second")
     if args.grace < 0:
         raise SystemExit("--grace must be zero or greater")
+    if args.limit < 1:
+        raise SystemExit("--limit must be at least 1")
     try:
         asyncio.run(amain(args))
     except KeyboardInterrupt:

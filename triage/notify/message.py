@@ -158,6 +158,12 @@ def _fold_targets(body: str) -> str:
 
 
 _RESOLVE = re.compile(r"temporary failure resolving\s+\S+", re.I)
+_LOG_LINE = re.compile(r"^(?:\d{4}-\d{2}-\d{2}T|##\[)")
+# A line whose only failure signal is a zero count. "0 Error(s)" is not an error.
+_ZERO_PHRASE = re.compile(
+    r"(?:(?<!\d)0\s+error(?:\(s\)|s)?|no\s+errors?|(?<!\d)0\s+failed)(?!\w)",
+    re.I,
+)
 
 
 def _signal_key(body: str) -> str:
@@ -178,26 +184,69 @@ def _strong_evidence(text: str) -> bool:
     return "shutdown signal" in text.lower()
 
 
-def select_key_lines(job_logs: dict[str, str], limit: int = MAX_KEY_LINES) -> list[str]:
-    """Up to `limit` log lines, evidence first and generic exit lines last.
+def _zero_only(body: str) -> bool:
+    """True when the line only reports a zero error or failure count."""
+    if _ZERO_PHRASE.search(body) is None:
+        return False
+    remainder = _ZERO_PHRASE.sub(" ", body)
+    remainder = re.sub(r"\[[^\]]*\]", " ", remainder)
+    remainder = " ".join(remainder.split())
+    if not remainder:
+        return True
+    return not _is_evidence(remainder) and not _strong_evidence(remainder)
 
-    Aggregator jobs are skipped. Identical lines are kept once. A generic
-    "Process completed with exit code N" line is used only when no other
-    line from a real job remains.
+
+def _fill(chosen: list[str], pool: list[str], limit: int, *, from_end: bool) -> None:
+    if len(chosen) >= limit or not pool:
+        return
+    kept = [line.split(": ", 1)[-1] for line in chosen]
+    room = limit - len(chosen)
+    ordered = pool if not from_end else list(reversed(pool))
+    picked: list[str] = []
+    for line in ordered:
+        body = line.split(": ", 1)[-1]
+        if any(body in item or item in body for item in kept):
+            continue
+        picked.append(line)
+        kept.append(body)
+        if len(picked) == room:
+            break
+    if from_end:
+        picked.reverse()
+    chosen.extend(picked)
+
+
+def select_key_lines(job_logs: dict[str, str], limit: int = MAX_KEY_LINES) -> list[str]:
+    """Up to `limit` lines: timeline errors, then ##[error], then other error lines.
+
+    Aggregator jobs are skipped. Identical lines are kept once. A line that
+    only reports zero errors is dropped. A generic exit line is used only when
+    no error line remains. Job names are neutralized the same way as before.
     """
-    buckets = {"strong": [], "weak": [], "other": [], "generic": []}
+    buckets = {"timeline": [], "marker": [], "strong": [], "weak": [], "other": [], "generic": []}
     placed: dict[str, tuple[str, int]] = {}
     for job, text in job_logs.items():
         if _aggregator(job):
             continue
+        in_timeline = False
         for raw in text.splitlines():
+            stripped = raw.strip()
+            if stripped == "[timeline errors]":
+                in_timeline = True
+                continue
+            if in_timeline and (not stripped or _LOG_LINE.match(stripped)):
+                in_timeline = False
             body = _fold_targets(_strip_log_chrome(raw))
             body = " ".join(body.split())
-            if not body or not re.search(r"[A-Za-z]", body):
+            if not body or not re.search(r"[A-Za-z]", body) or _zero_only(body):
                 continue
             key = _signal_key(body)
             shown = neutralize_key_line(job, 120) + ": " + body
-            if _GENERIC.match(body):
+            if in_timeline:
+                kind = "timeline"
+            elif "##[error]" in raw:
+                kind = "marker"
+            elif _GENERIC.match(body):
                 kind = "generic"
             elif _strong_evidence(body):
                 kind = "strong"
@@ -214,22 +263,14 @@ def select_key_lines(job_logs: dict[str, str], limit: int = MAX_KEY_LINES) -> li
                 continue
             buckets[kind].append(shown)
             placed[key] = (kind, len(buckets[kind]) - 1)
-    strong = buckets["strong"]
-    weak = buckets["weak"]
-    other = buckets["other"]
-    generic = buckets["generic"]
-    chosen = strong[-limit:]
-    if len(chosen) < limit:
-        kept = [line.split(": ", 1)[-1] for line in chosen]
-        extra = [
-            line
-            for line in weak
-            if not any(line.split(": ", 1)[-1] in item for item in kept)
-        ]
-        chosen.extend(extra[-(limit - len(chosen)):])
+    chosen: list[str] = []
+    _fill(chosen, buckets["timeline"], limit, from_end=False)
+    _fill(chosen, buckets["marker"], limit, from_end=True)
+    _fill(chosen, buckets["strong"], limit, from_end=True)
+    _fill(chosen, buckets["weak"], limit, from_end=True)
     if chosen:
         return chosen
-    return (other or generic)[-limit:]
+    return (buckets["other"] or buckets["generic"])[-limit:]
 
 
 def attempt_phrase(attempts: list[int], passed_on_retry: bool) -> str:

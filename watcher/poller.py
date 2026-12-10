@@ -47,9 +47,13 @@ class ObservedRun:
     conclusion: str
     created_at: datetime
     updated_at: datetime
+    repo_key: str = ""
 
     @property
     def slug(self) -> str:
+        """Storage key. Azure rows set repo_key so they cannot collide with owner/repo."""
+        if self.repo_key:
+            return self.repo_key
         return self.owner + "/" + self.name
 
 
@@ -134,3 +138,10 @@ async def list_completed_runs(session, owner: str, name: str, cutoff: datetime) 
     runs = list(found.values())
     runs.sort(key=lambda run: (run.created_at, run.run_id, run.attempt))
     return runs, older
+
+
+async def list_azure_completed_runs(client, org: str, project: str, cutoff: datetime) -> tuple[list[ObservedRun], int]:
+    """Completed Azure builds. The HTTP calls live in the Azure adapter."""
+    from triage.sources.azure_pipelines import list_completed_builds
+
+    return await list_completed_builds(client, org, project, cutoff)

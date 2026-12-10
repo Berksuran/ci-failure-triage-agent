@@ -141,7 +141,25 @@ def labels_disagree(d3_label: str, model_label: str | None) -> bool:
     return bool(model_label) and model_label != d3_label
 
 
-def apply_history(base: str, decided_by: str, reason: str, passed_on_retry: bool) -> tuple[str, str, str]:
+def apply_history(
+    base: str,
+    decided_by: str,
+    reason: str,
+    passed_on_retry: bool,
+    history_complete: bool = True,
+) -> tuple[str, str, str]:
+    """Apply the retry rule only when the adapter finished reading history.
+
+    history_complete false means the source could not check retries. The label
+    stays as it is, and the reason says no history rule ran. A complete history
+    keeps the GitHub wording.
+    """
+    if not history_complete:
+        return (
+            base,
+            decided_by,
+            reason + " Retry history is not available for this source, so no history rule was applied.",
+        )
     if passed_on_retry and base == "real_bug":
         return (
             "flaky",
@@ -187,6 +205,13 @@ def _passed_on_retry(state: TriageState) -> bool:
     if event is None:
         return False
     return bool(event.attempts.passed_on_retry)
+
+
+def _history_complete(state: TriageState) -> bool:
+    event = state.get("event")
+    if event is None:
+        return False
+    return bool(event.attempts.history_complete)
 
 
 async def load_event(state: TriageState, runtime: Runtime) -> dict:
@@ -266,7 +291,13 @@ def finalize(state: TriageState) -> dict:
             "timings": {"finalize": time.perf_counter() - started},
         }
     base, decided_by, reason = hybrid_choice(d3_label, confidence, llm_label, threshold)
-    final_label, decided_by, reason = apply_history(base, decided_by, reason, _passed_on_retry(state))
+    final_label, decided_by, reason = apply_history(
+        base,
+        decided_by,
+        reason,
+        _passed_on_retry(state),
+        _history_complete(state),
+    )
     return {
         "final_label": final_label,
         "decided_by": decided_by,
